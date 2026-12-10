@@ -78,33 +78,12 @@ jobs:
         with:
           cache-key: msrv
 
+      - uses: ./.github/actions/setup-vjs
+
       # Every workspace member must declare the same minimum, not just the
       # first package cargo happens to list.
       - name: Check the declared minimum Rust version
-        run: |
-          cargo metadata --no-deps --format-version 1 > metadata.json
-          python3 - <<'PY'
-          import json
-          import sys
-
-          with open("metadata.json", encoding="utf-8") as handle:
-              packages = json.load(handle)["packages"]
-
-          if not packages:
-              sys.exit("cargo metadata listed no packages")
-
-          failed = False
-          for package in packages:
-              declared = package.get("rust_version") or ""
-              print(f"{package['name']}: rust-version {declared or '<unset>'}")
-              if declared != "1.100":
-                  print(
-                      f"::error::{package['name']} must declare "
-                      f'rust-version = "1.100", found {declared or "<unset>"}.'
-                  )
-                  failed = True
-          sys.exit(1 if failed else 0)
-          PY
+        run: vjs .github/scripts/check-msrv.vts
 
       # Both test commands, because `--all-targets` does not run doctests and the
       # README samples are compiled as doctests.
