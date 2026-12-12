@@ -400,6 +400,96 @@ fn callback_argument_preflight_and_result_validation_bound_owned_trees() {
 }
 
 #[test]
+fn bounds_unprinted_helper_results_retained_in_bindings() {
+    let text = "x".repeat(4 * 1024 * 1024);
+    let functions = FuncMap::new().with("produce", move |_| Ok(Value::String(text.clone())));
+    let template = Template::parse(&"{{ $value := produce }}".repeat(5))
+        .unwrap()
+        .with_funcs(functions);
+    assert_eq!(
+        template.render_typed(&BTreeMap::new()),
+        Err(Error::ResourceLimitExceeded)
+    );
+}
+
+#[test]
+fn moved_callback_arguments_share_the_copy_budget() {
+    let text = "x".repeat(9 * 1024 * 1024);
+    let functions = FuncMap::new()
+        .with("produce", move |_| Ok(Value::String(text.clone())))
+        .with("consume", |_| Ok(Value::Null));
+    let template = Template::parse("{{ consume (produce) (produce) }}")
+        .unwrap()
+        .with_funcs(functions);
+    let options = RenderOptions::new().with_max_live_value_bytes(24 * 1024 * 1024);
+    assert_eq!(
+        template.render_typed_with_options(&BTreeMap::new(), options),
+        Err(Error::ResourceLimitExceeded)
+    );
+}
+
+#[test]
+fn moved_callback_arguments_charge_value_nodes_without_copying() {
+    let functions = FuncMap::new()
+        .with("produce", |_| Ok(Value::List(vec![Value::Null; 2])))
+        .with("consume", |_| Ok(Value::Null));
+    let template = Template::parse("{{ consume (produce) }}")
+        .unwrap()
+        .with_funcs(functions);
+    let options = RenderOptions::new().with_max_node_evaluations(9);
+    assert_eq!(
+        template.render_typed_with_options(&BTreeMap::new(), options),
+        Err(Error::ResourceLimitExceeded)
+    );
+    assert_eq!(
+        template.render_typed(&BTreeMap::new()),
+        Ok("<no value>".into())
+    );
+}
+
+#[test]
+fn live_budget_counts_shared_values_once_and_releases_each_scope() {
+    let functions = FuncMap::new().with("produce", |_| Ok(Value::String("x".repeat(1024))));
+    let template =
+        Template::parse("{{ range .items }}{{ $value := produce }}{{ $alias := $value }}{{ end }}")
+            .unwrap()
+            .with_funcs(functions);
+    let data = map([("items", Value::List(vec![Value::Null; 10]))]);
+    let options = RenderOptions::new()
+        .with_max_live_value_bytes(2048)
+        .with_max_output_length(0);
+    assert_eq!(
+        template.render_typed_with_options(&data, options),
+        Ok(String::new())
+    );
+}
+
+#[test]
+fn live_budget_counts_spare_owned_capacity_and_copies_of_owned_children() {
+    let functions = FuncMap::new()
+        .with("spare", |_| Ok(Value::List(Vec::with_capacity(2048))))
+        .with("tree", |_| {
+            Ok(Value::Map(map([(
+                "child",
+                Value::String("x".repeat(1024)),
+            )])))
+        });
+    let options = RenderOptions::new().with_max_live_value_bytes(2048);
+    for source in [
+        "{{ $value := spare }}",
+        "{{ $tree := tree }}{{ $child := $tree.child }}",
+    ] {
+        let template = Template::parse(source)
+            .unwrap()
+            .with_funcs(functions.clone());
+        assert_eq!(
+            template.render_typed_with_options(&BTreeMap::new(), options),
+            Err(Error::ResourceLimitExceeded)
+        );
+    }
+}
+
+#[test]
 fn legacy_expansion_is_bounded_by_depth_and_key_length() {
     let template = Template::parse("literal").unwrap();
     for key in ["a.".repeat(101), "a".repeat(4097)] {

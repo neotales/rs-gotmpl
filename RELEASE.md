@@ -19,7 +19,8 @@ before the bridge, which depends on them.
 5. Commit the manifests and lockfile. Verify the workflow publishes only on a version
    tag push, after matching all three versions and running `cargo deny --locked check`
     and `cargo audit` at that tag. Manual dispatch runs checks and package dry-runs only.
-6. Push the release commit and create an annotated tag with
+6. For the first bridge release, complete the bootstrap handoff below before
+   creating the tag. Push the release commit and create an annotated tag with
    `git tag -a vX.Y.Z -m "vX.Y.Z"`. Push the tag only after the gates pass.
 
 ## Publish in dependency order
@@ -28,12 +29,19 @@ before the bridge, which depends on them.
    `neotales-gotmpl-sprig`. It skips exact versions already present and retries
    rate limits and crates.io index lag; other registry errors fail the job.
 
-For the first bridge publication, coordinate this order with the release operator.
-Crates.io trusted publishing cannot create the new crate. After the tagged checks pass
-and both cores are indexed, the operator checks out the same tag and runs
-`cargo publish --locked -p neotales-gotmpl-sprig` with the approved manual publishing
-procedure. Then configure the crate's trusted publisher for `release.yml` and rerun
-the tagged job if needed. Do not put a long-lived token in the repository or CI.
+Crates.io trusted publishing cannot create a crate. Before the first release
+tag, the release operator must confirm that `neotales-gotmpl-sprig` has been
+bootstrapped at `0.0.0-alpha.0` through the manual `publish.sh` procedure and
+that its trusted publisher is configured for `release.yml`. Prepare the
+bootstrap separately from this lockstep workspace; it cannot require core
+versions that have not reached crates.io.
+
+If the release owner approves bootstrapping at the first lockstep version,
+record the exception and name the release operator before creating the tag.
+Once the tagged checks pass and both cores are indexed, that operator must
+publish the bridge manually from the same tag and configure its trusted
+publisher. Do not start a lockstep publish without a verified bootstrap or an
+approved exception. Do not put a long-lived token in the repository or CI.
 
 ## Recovery
 

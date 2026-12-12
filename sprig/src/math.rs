@@ -322,9 +322,6 @@ fn round(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     } else {
         0.5
     };
-    if !value.is_finite() || !threshold.is_finite() {
-        return Err(invalid(helper, "expects finite numbers"));
-    }
     if places >= 0 && matches!(arguments[0], Value::Int(_) | Value::Uint(_)) {
         return Ok(arguments[0].clone());
     }
@@ -435,14 +432,8 @@ fn pick_float(
 ) -> Result<Value, Error> {
     let mut best = &arguments[0];
     let mut best_value = float(helper, best)?;
-    if !best_value.is_finite() {
-        return Err(invalid(helper, "expects finite numbers"));
-    }
     for argument in &arguments[1..] {
         let value = float(helper, argument)?;
-        if !value.is_finite() {
-            return Err(invalid(helper, "expects finite numbers"));
-        }
         if better(value, best_value) {
             best = argument;
             best_value = value;

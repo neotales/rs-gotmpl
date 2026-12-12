@@ -13,34 +13,35 @@
 //! the order a caller wrote them, so a rendered template does not depend on the
 //! iteration order of the map it came from.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::support;
+use crate::support::{self, KeyBudget};
 use crate::{Context, Error, Value, arity, invalid};
 
 /// Dispatches a dictionary helper.
 pub(super) const DISPATCH: crate::Dispatch =
     |name, arguments, context| dispatch(name, arguments, context);
 
-// No dictionary helper reads the call site; only `env` and `expandenv` do.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn dispatch(
     name: &str,
     arguments: &[Value],
-    _context: &Context<'_>,
+    context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
+    let mut budget = KeyBudget::new(context.limits());
     let result = match name {
-        "dict" => dict(arguments),
-        "get" => get(arguments),
-        "set" => set(arguments),
-        "unset" => unset(arguments),
-        "hasKey" => has_key(arguments),
-        "pluck" => pluck(arguments),
+        "dict" => dict(arguments, &mut budget),
+        "get" => get(arguments, &mut budget),
+        "set" => set(arguments, &mut budget),
+        "unset" => unset(arguments, &mut budget),
+        "hasKey" => has_key(arguments, &mut budget),
+        "pluck" => pluck(arguments, &mut budget),
         "keys" => keys(arguments),
         "values" => values(arguments),
-        "pick" => pick(arguments),
-        "omit" => omit(arguments),
-        "dig" => dig(arguments),
+        "pick" => select("pick", arguments, true, &mut budget),
+        "omit" => select("omit", arguments, false, &mut budget),
+        "dig" => dig(arguments, &mut budget),
         "merge" => merge(name, arguments, false),
         "mergeOverwrite" => merge(name, arguments, true),
         "deepCopy" => deep_copy(arguments),
@@ -63,17 +64,19 @@ pub(super) fn takes_rendered_strings(_name: &str) -> bool {
 /// stored against an empty string rather than refused, which is what makes
 /// `dict 1 2 "three" "four" 5 | get "5"` an empty string instead of an error,
 /// and a repeated key keeps its last value.
-fn dict(arguments: &[Value]) -> Result<Value, Error> {
+fn dict(arguments: &[Value], budget: &mut KeyBudget<'_>) -> Result<Value, Error> {
     arity("dict", arguments.len(), 0, None)?;
+    budget.check_count(arguments.len().div_ceil(2))?;
     let mut entries = BTreeMap::new();
     // `Dict` steps through the arguments two at a time, so only the even indexes
     // are keys and the odd ones are their values.
     for pair in arguments.chunks(2) {
+        let key = budget.render(&pair[0])?.into_owned();
         let value = pair
             .get(1)
             .cloned()
             .unwrap_or_else(|| Value::String(String::new()));
-        entries.insert(pair[0].render(), value);
+        entries.insert(key, value);
     }
     Ok(Value::Map(entries))
 }
@@ -82,11 +85,11 @@ fn dict(arguments: &[Value]) -> Result<Value, Error> {
 ///
 /// `Get` answers a missing key with `""` rather than an error, because a
 /// template reading an optional value should not have to guard the lookup.
-fn get(arguments: &[Value]) -> Result<Value, Error> {
+fn get(arguments: &[Value], budget: &mut KeyBudget<'_>) -> Result<Value, Error> {
     arity("get", arguments.len(), 2, Some(2))?;
-    let (entries, key) = map_key("get", arguments)?;
+    let (entries, key) = map_key("get", arguments, budget)?;
     Ok(entries
-        .get(&key)
+        .get(key.as_ref())
         .cloned()
         .unwrap_or_else(|| Value::String(String::new())))
 }
@@ -98,10 +101,12 @@ fn get(arguments: &[Value]) -> Result<Value, Error> {
 /// same object. `Value` is a persistent tree instead, so the new map is
 /// returned: the rendered result of `set` is the same either way, and a caller
 /// that ignores it cannot accidentally change a dictionary another helper reads.
-fn set(arguments: &[Value]) -> Result<Value, Error> {
+fn set(arguments: &[Value], budget: &mut KeyBudget<'_>) -> Result<Value, Error> {
     arity("set", arguments.len(), 3, Some(3))?;
-    let mut updated = support::map("set", &arguments[0])?.clone();
-    updated.insert(arguments[1].render(), arguments[2].clone());
+    let entries = support::map("set", &arguments[0])?;
+    let key = budget.render(&arguments[1])?.into_owned();
+    let mut updated = entries.clone();
+    updated.insert(key, arguments[2].clone());
     Ok(Value::Map(updated))
 }
 
@@ -111,20 +116,22 @@ fn set(arguments: &[Value]) -> Result<Value, Error> {
 /// removes every key it is given, and that is the behavior kept here: a caller
 /// naming two keys is asking for both to go, and a key that is already absent is
 /// not an error.
-fn unset(arguments: &[Value]) -> Result<Value, Error> {
+fn unset(arguments: &[Value], budget: &mut KeyBudget<'_>) -> Result<Value, Error> {
     arity("unset", arguments.len(), 2, None)?;
-    let mut remaining = support::map("unset", &arguments[0])?.clone();
-    for key in &arguments[1..] {
-        remaining.remove(&key.render());
-    }
-    Ok(Value::Map(remaining))
+    let entries = support::map("unset", &arguments[0])?;
+    budget.check_count(arguments.len() - 1)?;
+    let removed = arguments[1..]
+        .iter()
+        .map(|key| budget.render(key))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(select_keys(entries, &removed, false))
 }
 
 /// Reports whether the map holds `KEY`.
-fn has_key(arguments: &[Value]) -> Result<Value, Error> {
+fn has_key(arguments: &[Value], budget: &mut KeyBudget<'_>) -> Result<Value, Error> {
     arity("hasKey", arguments.len(), 2, Some(2))?;
-    let (entries, key) = map_key("hasKey", arguments)?;
-    Ok(Value::Bool(entries.contains_key(&key)))
+    let (entries, key) = map_key("hasKey", arguments, budget)?;
+    Ok(Value::Bool(entries.contains_key(key.as_ref())))
 }
 
 /// Collects one key from every map in a list of maps.
@@ -133,13 +140,13 @@ fn has_key(arguments: &[Value]) -> Result<Value, Error> {
 /// not carry the key. So `pluck "name" $a $b` returns one value per map that has
 /// a name, and a map without one shortens the result instead of filling it with
 /// an empty string.
-fn pluck(arguments: &[Value]) -> Result<Value, Error> {
+fn pluck(arguments: &[Value], budget: &mut KeyBudget<'_>) -> Result<Value, Error> {
     arity("pluck", arguments.len(), 2, None)?;
-    let key = arguments[0].render();
+    let key = budget.render(&arguments[0])?;
     let mut plucked = Vec::new();
     for source in &arguments[1..] {
         let entries = support::map("pluck", source)?;
-        if let Some(value) = entries.get(&key) {
+        if let Some(value) = entries.get(key.as_ref()) {
             plucked.push(value.clone());
         }
     }
@@ -171,16 +178,6 @@ fn values(arguments: &[Value]) -> Result<Value, Error> {
     Ok(Value::List(entries.values().cloned().collect()))
 }
 
-/// Returns a map holding only the named keys.
-fn pick(arguments: &[Value]) -> Result<Value, Error> {
-    select("pick", arguments, true)
-}
-
-/// Returns a map without the named keys.
-fn omit(arguments: &[Value]) -> Result<Value, Error> {
-    select("omit", arguments, false)
-}
-
 /// Walks a path of keys into nested maps, answering `DEFAULT` when it misses.
 ///
 /// `DEFAULT` is a required argument and is returned with its own type, so
@@ -190,12 +187,13 @@ fn omit(arguments: &[Value]) -> Result<Value, Error> {
 /// is returned. A path that runs out on a map likewise falls back, which is why
 /// `dig "a" "b" "c" "nope" $d` over `{"a": {"b": "c"}}` is `"nope"` and not
 /// `"c"`.
-fn dig(arguments: &[Value]) -> Result<Value, Error> {
+fn dig(arguments: &[Value], budget: &mut KeyBudget<'_>) -> Result<Value, Error> {
     arity("dig", arguments.len(), 3, None)?;
     let depth = arguments.len() - 2;
     let mut entries = support::map("dig", &arguments[arguments.len() - 1])?;
     for (step, key) in arguments[..depth].iter().enumerate() {
-        let Some(found) = entries.get(&key.render()) else {
+        let key = budget.render(key)?;
+        let Some(found) = entries.get(key.as_ref()) else {
             return Ok(arguments[depth].clone());
         };
         match found {
@@ -277,12 +275,13 @@ fn deep_equal(arguments: &[Value]) -> Result<Value, Error> {
 fn map_key<'a>(
     helper: &str,
     arguments: &'a [Value],
-) -> Result<(&'a BTreeMap<String, Value>, String), Error> {
+    budget: &mut KeyBudget<'_>,
+) -> Result<(&'a BTreeMap<String, Value>, Cow<'a, str>), Error> {
     if let Value::Map(entries) = &arguments[0] {
-        return Ok((entries, arguments[1].render()));
+        return Ok((entries, budget.render(&arguments[1])?));
     }
     if let Value::Map(entries) = &arguments[1] {
-        return Ok((entries, arguments[0].render()));
+        return Ok((entries, budget.render(&arguments[0])?));
     }
     Err(invalid(helper, "a dictionary argument"))
 }
@@ -294,27 +293,46 @@ fn map_key<'a>(
 /// lets a number and the string it renders as be the same key. Naming no key at
 /// all is legal: `pick` then returns an empty map and `omit` returns the map
 /// unchanged.
-fn select(name: &str, arguments: &[Value], include: bool) -> Result<Value, Error> {
+fn select(
+    name: &str,
+    arguments: &[Value],
+    include: bool,
+    budget: &mut KeyBudget<'_>,
+) -> Result<Value, Error> {
     arity(name, arguments.len(), 1, None)?;
-    let Some((index, entries)) = arguments.iter().enumerate().find_map(|(index, argument)| {
-        support::map(name, argument)
-            .ok()
-            .map(|entries| (index, entries))
-    }) else {
+    budget.check_count(arguments.len() - 1)?;
+    let Some((index, entries)) =
+        arguments
+            .iter()
+            .enumerate()
+            .find_map(|(index, argument)| match argument {
+                Value::Map(entries) => Some((index, entries)),
+                _ => None,
+            })
+    else {
         return Err(invalid(name, "a dictionary argument"));
     };
-    let wanted: BTreeSet<String> = arguments
+    let wanted = arguments
         .iter()
         .enumerate()
         .filter(|(position, _)| *position != index)
-        .map(|(_, argument)| argument.render())
-        .collect();
-    let selected = entries
-        .iter()
-        .filter(|(key, _)| wanted.contains(*key) == include)
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    Ok(Value::Map(selected))
+        .map(|(_, argument)| budget.render(argument))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(select_keys(entries, &wanted, include))
+}
+
+fn select_keys(
+    entries: &BTreeMap<String, Value>,
+    keys: &BTreeSet<Cow<'_, str>>,
+    include: bool,
+) -> Value {
+    Value::Map(
+        entries
+            .iter()
+            .filter(|(key, _)| keys.contains(key.as_str()) == include)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

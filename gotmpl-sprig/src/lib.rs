@@ -20,7 +20,7 @@ pub const MAX_CONVERSION_DEPTH: usize = 128;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum BridgeError {
-    /// The input exceeded [`MAX_CONVERSION_DEPTH`].
+    /// The input exceeded the configured conversion depth or [`MAX_CONVERSION_DEPTH`].
     DepthLimit,
     /// A value variant is not understood by this version of the bridge.
     UnsupportedVariant,
@@ -478,18 +478,23 @@ fn discard_sprig_values(pending: Vec<SprigValue>) {
     }
 }
 
-/// Calls one registered Sprig helper.
+/// Calls a Sprig helper by name with default limits and no clock or environment.
+/// No [`FuncMap`] registration is required.
 ///
 /// # Errors
-/// Returns an engine error if the helper is unknown or the call fails.
+/// An unknown name returns [`EngineError::UnknownFunction`]. A Sprig error,
+/// including [`neotales_sprig::Error::MissingClock`], is wrapped as
+/// [`neotales_gotmpl::Error::Function`]. Bounded argument rendering can return
+/// [`EngineError::ResourceLimitExceeded`] before Sprig is called.
 pub fn call(name: &str, arguments: &[Value]) -> Result<Value, EngineError> {
     call_with(name, arguments, &Context::default())
 }
 
-/// Calls a Sprig helper with the supplied owned bridge context.
+/// Calls a Sprig helper with the supplied bridge context, without registration.
 ///
 /// # Errors
-/// Returns an engine error if the helper is unknown or the call fails.
+/// Like [`call`], returns engine errors, wrapping Sprig failures as
+/// [`EngineError::Function`].
 pub fn call_with(name: &str, arguments: &[Value], context: &Context) -> Result<Value, EngineError> {
     invoke(name, arguments, &context.sprig_context())
 }
@@ -507,15 +512,20 @@ fn invoke(
     let conversion_error = |e: BridgeError| EngineError::function(name, e.to_string());
     budget.children(arguments.len()).map_err(conversion_error)?;
     let mut converted = Vec::with_capacity(arguments.len());
+    let mut remaining_rendered = budget.bytes;
     for arg in arguments {
         converted.push(if rendered {
-            budget.node(0).map_err(conversion_error)?;
             if let Value::String(text) = arg {
+                budget.node(0).map_err(conversion_error)?;
                 budget.text(text).map_err(conversion_error)?;
+                remaining_rendered = remaining_rendered
+                    .checked_sub(text.len())
+                    .ok_or_else(|| conversion_error(BridgeError::SizeLimit))?;
                 SprigValue::String(text.clone())
             } else {
-                let text = arg.try_render()?;
-                budget.text(&text).map_err(conversion_error)?;
+                preflight_rendered_input(arg, 0, &mut budget).map_err(conversion_error)?;
+                let text = arg.try_render_with_max_bytes(remaining_rendered)?;
+                remaining_rendered -= text.len();
                 SprigValue::String(text)
             }
         } else {
@@ -525,6 +535,45 @@ fn invoke(
     let result = neotales_sprig::call_with(name, &converted, context)
         .map_err(|e| EngineError::function(name, e.to_string()))?;
     convert_from_sprig(result, &mut Budget::new(context.limits())).map_err(conversion_error)
+}
+
+// Depth is checked before descending and capped at MAX_CONVERSION_DEPTH.
+// Unlike display rendering, this must also visit object members and receivers.
+fn preflight_rendered_input(
+    value: &Value,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<(), BridgeError> {
+    budget.node(depth)?;
+    let entries = match value {
+        Value::String(text) => return budget.text(text),
+        Value::List(values) => {
+            budget.children(values.len())?;
+            for value in values {
+                preflight_rendered_input(value, depth + 1, budget)?;
+            }
+            return Ok(());
+        }
+        Value::Map(entries) => entries,
+        Value::Object { display, members } => {
+            budget.text(display)?;
+            members
+        }
+        Value::Method { helper, receiver } => {
+            budget.text(helper)?;
+            return preflight_rendered_input(receiver, depth + 1, budget);
+        }
+        Value::Bool(_) | Value::Int(_) | Value::Uint(_) | Value::Float(_) | Value::Null => {
+            return Ok(());
+        }
+        _ => return Err(BridgeError::UnsupportedVariant),
+    };
+    budget.children(entries.len())?;
+    for (key, value) in entries {
+        budget.text(key)?;
+        preflight_rendered_input(value, depth + 1, budget)?;
+    }
+    Ok(())
 }
 
 /// Registers all Sprig helper names; existing function names are replaced.
@@ -593,4 +642,81 @@ fn closure(
 ) -> impl Fn(&str, &[Value]) -> Result<Value, EngineError> + Send + Sync + 'static {
     let context = Arc::new(context);
     move |name, args| call_with(name, args, &context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BridgeError, Context, EngineError, Limits, Value, call_with};
+    use std::collections::BTreeMap;
+
+    // Conversion bounds must inspect original structure, including unprinted children.
+    #[test]
+    fn rendered_arguments_preflight_hidden_depth_and_nodes() {
+        let inner = Value::List(vec![Value::Int(7)]);
+        let object = Value::Object {
+            display: "x".into(),
+            members: BTreeMap::from([("hidden".into(), inner)]),
+        };
+        let mut limits = Limits::new();
+        limits.max_depth = 1;
+        assert_eq!(
+            call_with(
+                "upper",
+                std::slice::from_ref(&object),
+                &Context::new().with_limits(limits)
+            ),
+            Err(EngineError::function(
+                "upper",
+                BridgeError::DepthLimit.to_string()
+            ))
+        );
+        limits.max_depth = 2;
+        limits.max_items = 2;
+        assert_eq!(
+            call_with(
+                "upper",
+                std::slice::from_ref(&object),
+                &Context::new().with_limits(limits)
+            ),
+            Err(EngineError::function(
+                "upper",
+                BridgeError::SizeLimit.to_string()
+            ))
+        );
+        limits.max_items = 3;
+        assert_eq!(
+            call_with("upper", &[object], &Context::new().with_limits(limits)),
+            Ok(Value::String("X".into()))
+        );
+    }
+
+    #[test]
+    fn rendered_arguments_charge_hidden_bytes_and_render_within_remaining_bytes() {
+        let mut limits = Limits::new();
+        limits.max_bytes = 4;
+        let context = Context::new().with_limits(limits);
+        let object = Value::Method {
+            helper: "a".into(),
+            receiver: Box::new(Value::String("bbbb".into())),
+        };
+        let limit_error = || {
+            Err(EngineError::function(
+                "upper",
+                BridgeError::SizeLimit.to_string(),
+            ))
+        };
+        assert_eq!(call_with("upper", &[object], &context), limit_error());
+        assert_eq!(
+            call_with(
+                "trimPrefix",
+                &[Value::String("x".into()), Value::List(vec![Value::Int(12)])],
+                &context
+            ),
+            Err(EngineError::ResourceLimitExceeded)
+        );
+        assert_eq!(
+            call_with("upper", &[Value::List(vec![Value::Int(12)])], &context),
+            Ok(Value::String("[12]".into()))
+        );
+    }
 }

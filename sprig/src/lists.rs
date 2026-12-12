@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::support::{TextBuffer, any_text, bounded_text, integer, list as list_of};
+use crate::support::{KeyBudget, TextBuffer, bounded_text, integer, list as list_of};
 use crate::{Context, Error, Value, arity, invalid};
 
 /// Dispatches a lists helper.
@@ -80,7 +80,7 @@ fn call(name: &str, arguments: &[Value], context: &Context<'_>) -> Option<Result
         "has" => has(name, arguments, context),
         "without" => without(name, arguments, context),
         "join" => join(name, arguments, context.limits().max_bytes),
-        "sortAlpha" => sort_alpha(name, arguments),
+        "sortAlpha" => sort_alpha(name, arguments, context.limits()),
         "slice" => slice(name, arguments),
         "chunk" => chunk(name, arguments, context.limits()),
         "seq" => seq(name, arguments, context),
@@ -374,15 +374,27 @@ fn join(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
 ///
 /// Rust's `String` ordering is a byte-wise comparison, which is what ordinal
 /// means, so `sortAlpha` sorts exactly as the reference does.
-fn sort_alpha(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn sort_alpha(name: &str, arguments: &[Value], limits: &crate::Limits) -> Result<Value, Error> {
     arity(name, arguments.len(), 1, Some(1))?;
+    let mut budget = KeyBudget::new(limits);
     let Value::List(values) = &arguments[0] else {
         // A scalar answers with a one-element list of its text, not with itself.
-        return Ok(Value::List(vec![Value::String(any_text(&arguments[0]))]));
+        return Ok(Value::List(vec![Value::String(
+            budget.render(&arguments[0])?.into_owned(),
+        )]));
     };
-    let mut sorted = values.clone();
-    sorted.sort_by_cached_key(Value::render);
-    Ok(Value::List(sorted))
+    budget.check_count(values.len())?;
+    let mut keys = Vec::new();
+    for (index, value) in values.iter().enumerate() {
+        keys.push((budget.render(value)?, index));
+    }
+    // Break ties by source position to preserve the original stable ordering.
+    keys.sort_unstable();
+    Ok(Value::List(
+        keys.into_iter()
+            .map(|(_, index)| values[index].clone())
+            .collect(),
+    ))
 }
 
 /// Implements `SliceRange`, Go's half-open `s[low:high]`.

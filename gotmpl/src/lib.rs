@@ -80,6 +80,12 @@ impl ParseOptions {
 pub struct RenderOptions<'a> {
     /// Maximum number of UTF-8 bytes written to the final output.
     pub max_output_length: usize,
+    /// Maximum estimated bytes of owned values live at once during evaluation.
+    ///
+    /// Defaults to 16 MiB, independent of output. This counts retained helper
+    /// results and argument copies, not borrowed input, the AST, or allocations
+    /// inside host callbacks before they return.
+    pub max_live_value_bytes: usize,
     /// Maximum number of range iterations in one render.
     pub max_iterations: usize,
     /// Maximum number of safe helper calls in one render.
@@ -119,6 +125,7 @@ impl Default for RenderOptions<'_> {
     fn default() -> Self {
         Self {
             max_output_length: 4_194_304,
+            max_live_value_bytes: 16 * 1024 * 1024,
             max_iterations: 100_000,
             max_function_calls: 100_000,
             max_template_expansions: 100_000,
@@ -135,6 +142,7 @@ impl fmt::Debug for RenderOptions<'_> {
         formatter
             .debug_struct("RenderOptions")
             .field("max_output_length", &self.max_output_length)
+            .field("max_live_value_bytes", &self.max_live_value_bytes)
             .field("max_iterations", &self.max_iterations)
             .field("max_function_calls", &self.max_function_calls)
             .field("max_template_expansions", &self.max_template_expansions)
@@ -157,6 +165,13 @@ impl<'a> RenderOptions<'a> {
     #[must_use]
     pub const fn with_max_output_length(mut self, value: usize) -> Self {
         self.max_output_length = value;
+        self
+    }
+
+    /// Returns these options with a different live value byte limit.
+    #[must_use]
+    pub const fn with_max_live_value_bytes(mut self, value: usize) -> Self {
+        self.max_live_value_bytes = value;
         self
     }
 
@@ -1152,8 +1167,9 @@ fn append_unicode_escape(
 }
 
 fn trim_trailing_whitespace_lexeme(lexemes: &mut [Lexeme]) {
-    if let Some(Lexeme::Text(value)) = lexemes.last_mut() {
-        *value = value.trim_end_matches(is_template_space).to_owned();
+    if let Some(Lexeme::Text(text)) = lexemes.last_mut() {
+        let trimmed_len = text.trim_end_matches(is_template_space).len();
+        text.truncate(trimmed_len);
     }
 }
 
@@ -1161,6 +1177,35 @@ fn trim_trailing_whitespace_lexeme(lexemes: &mut [Lexeme]) {
 mod tests {
     use super::{Error, FuncMap, MissingValueBehavior, RenderOptions, Template, Value};
     use std::collections::BTreeMap;
+
+    // Hot-path regression: check buffer reuse rather than a wall-clock deadline.
+    #[test]
+    fn repeated_left_trim_comments_do_not_copy_retained_text() {
+        use super::{Lexeme, trim_trailing_whitespace_lexeme};
+
+        let body = "é".repeat(128 * 1024);
+        let mut text = body.clone();
+        text.push_str(" \t\r\n");
+        let buffer = text.as_ptr();
+        let mut lexemes = [Lexeme::Text(text)];
+        for _ in 0..2 {
+            trim_trailing_whitespace_lexeme(&mut lexemes);
+            let Lexeme::Text(text) = &lexemes[0] else {
+                unreachable!();
+            };
+            assert_eq!(text.as_ptr(), buffer, "trim must reuse the buffer");
+            assert_eq!(text.len(), body.len());
+        }
+
+        let source = format!("{body} \n{}", "{{- /* ignored */}}".repeat(16_384));
+        assert_eq!(
+            Template::parse(&source)
+                .unwrap()
+                .render_typed(&BTreeMap::new())
+                .unwrap(),
+            body
+        );
+    }
 
     #[test]
     fn renders_dot_paths_comments_and_whitespace_trimming() {

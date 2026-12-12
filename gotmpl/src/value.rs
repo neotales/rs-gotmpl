@@ -147,7 +147,18 @@ impl Value {
     ///
     /// Returns a resource limit error when a bound is exceeded.
     pub fn try_render(&self) -> Result<String, crate::Error> {
+        self.try_render_with_max_bytes(4_194_304)
+    }
+
+    /// Renders this value under the given UTF-8 byte limit and the hard
+    /// ceilings of 4 MiB and 100 levels. Checks each write before appending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::ResourceLimitExceeded`] when a bound is exceeded.
+    pub fn try_render_with_max_bytes(&self, max_bytes: usize) -> Result<String, crate::Error> {
         use crate::Error;
+        let max_bytes = max_bytes.min(4_194_304);
         let mut output = String::new();
         render(ValueRef::Value(self), |event| {
             match event {
@@ -155,7 +166,7 @@ impl Value {
                     return Err(Error::ResourceLimitExceeded);
                 }
                 Event::Text(text) => {
-                    if text.len() > 4_194_304usize.saturating_sub(output.len()) {
+                    if text.len() > max_bytes.saturating_sub(output.len()) {
                         return Err(Error::ResourceLimitExceeded);
                     }
                     output.push_str(text);

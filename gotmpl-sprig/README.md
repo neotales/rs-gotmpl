@@ -25,16 +25,18 @@ use std::collections::BTreeMap;
 use neotales_gotmpl::{Error, FuncMap, Template, Value};
 use neotales_gotmpl_sprig::register_hermetic;
 
-let mut functions = FuncMap::new();
-register_hermetic(&mut functions);
-let template = Template::parse(r#"app: {{ .name | upper | quote }}; id: {{ .id | toJson }}"#)?
-    .with_funcs(functions);
-let values = BTreeMap::from([
-    ("name".into(), Value::String("acme".into())),
-    ("id".into(), Value::Uint(u64::MAX)),
-]);
-assert_eq!(template.render_typed(&values)?, "app: \"ACME\"; id: 18446744073709551615");
-# Ok::<(), Error>(())
+fn main() -> Result<(), Error> {
+    let mut functions = FuncMap::new();
+    register_hermetic(&mut functions);
+    let template = Template::parse(r#"app: {{ .name | upper | quote }}; id: {{ .id | toJson }}"#)?
+        .with_funcs(functions);
+    let values = BTreeMap::from([
+        ("name".into(), Value::String("acme".into())),
+        ("id".into(), Value::Uint(u64::MAX)),
+    ]);
+    assert_eq!(template.render_typed(&values)?, "app: \"ACME\"; id: 18446744073709551615");
+    Ok(())
+}
 ```
 
 **Capture an environment and a clock snapshot.** The `_with_context` registration
@@ -61,7 +63,9 @@ assert_eq!(template.render_typed(&BTreeMap::new())?, "eu-west @ 1970-01-01 (1m0s
 # Ok::<(), Error>(())
 ```
 
-Use `call` or `call_with` to invoke one helper. `to_sprig_value` and
+Use `neotales_gotmpl_sprig::call` or `call_with` to invoke one helper directly,
+without registering it in a `FuncMap`. Both wrap Sprig errors, including
+`MissingClock`, as `neotales_gotmpl::Error::Function`. `to_sprig_value` and
 `from_sprig_value` return `BridgeError` for unsupported variants or conversion
 limits. The bridge does not read host state.
 

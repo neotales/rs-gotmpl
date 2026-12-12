@@ -1,6 +1,6 @@
 //! Borrowed evaluation, render budgets, and language built-ins.
 
-use std::{cmp::Ordering, collections::BTreeMap, rc::Rc};
+use std::{cell::Cell, cmp::Ordering, collections::BTreeMap, mem::size_of, rc::Rc};
 
 use crate::{
     Error, FuncMap, HARD_DEPTH, MissingValueBehavior, Part, RangeDeclaration, RenderOptions,
@@ -10,13 +10,46 @@ use crate::{
 };
 
 const MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
+const VALUE_BYTES: usize = size_of::<Value>();
+
+// Shared aliases own one reservation. Returning it on drop lets later range
+// iterations reuse the budget without allocating a render-wide counter.
+struct LiveBytes<'budget> {
+    remaining: &'budget Cell<usize>,
+    reserved: usize,
+}
+
+impl LiveBytes<'_> {
+    fn reserve(&mut self, bytes: usize) -> Result<(), Error> {
+        let remaining = self
+            .remaining
+            .get()
+            .checked_sub(bytes)
+            .ok_or(Error::ResourceLimitExceeded)?;
+        self.remaining.set(remaining);
+        self.reserved += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for LiveBytes<'_> {
+    fn drop(&mut self) {
+        self.remaining.set(self.remaining.get() + self.reserved);
+    }
+}
+
+struct OwnedValue<'budget> {
+    value: Value,
+    footprint: Footprint,
+    live: LiveBytes<'budget>,
+}
 
 // Caller data, AST literals and range items borrow. Reference counting stays
 // local to the render, and is used only for results returned by host functions.
 #[derive(Clone)]
-enum EvalValue<'a> {
+enum EvalValue<'a, 'budget> {
     Borrowed(ValueRef<'a>),
-    Owned(Rc<Value>),
+    Owned(Rc<OwnedValue<'budget>>),
     Small(Small),
 }
 
@@ -39,11 +72,11 @@ impl From<Small> for Value {
     }
 }
 
-impl EvalValue<'_> {
+impl<'budget> EvalValue<'_, 'budget> {
     fn view<'b>(&'b self, scratch: &'b mut Value) -> ValueRef<'b> {
         match self {
             Self::Borrowed(value) => *value,
-            Self::Owned(value) => ValueRef::Value(value),
+            Self::Owned(value) => ValueRef::Value(&value.value),
             Self::Small(value) => {
                 *scratch = (*value).into();
                 ValueRef::Value(scratch)
@@ -63,22 +96,40 @@ impl EvalValue<'_> {
     fn into_value(
         self,
         copies: &mut CopyBudget,
-        state: &mut State<'_, '_>,
+        live: &mut LiveBytes<'budget>,
+        state: &mut State<'budget, '_>,
     ) -> Result<Value, Error> {
         match self {
-            Self::Small(value) => Ok(value.into()),
-            Self::Borrowed(value) => copy_value(value, copies, state),
+            Self::Small(value) => {
+                copies.bytes(VALUE_BYTES)?;
+                Ok(value.into())
+            }
+            Self::Borrowed(value) => copy_argument(value, copies, live, state),
             Self::Owned(value) => match Rc::try_unwrap(value) {
-                Ok(value) => Ok(value),
-                Err(value) => copy_value(ValueRef::Value(&value), copies, state),
+                Ok(OwnedValue {
+                    value,
+                    footprint,
+                    live: previous,
+                }) => {
+                    copies.bytes(footprint.bytes)?;
+                    state.nodes(footprint.nodes)?;
+                    // The callback argument array already paid for the root slot.
+                    drop(previous);
+                    live.reserve(footprint.bytes - VALUE_BYTES)?;
+                    Ok(value)
+                }
+                Err(value) => copy_argument(ValueRef::Value(&value.value), copies, live, state),
             },
         }
     }
 
     fn select(
         self,
-        state: &mut State<'_, '_>,
-        op: impl for<'b> FnOnce(ValueRef<'b>, &mut State<'_, '_>) -> Result<EvalValue<'b>, Error>,
+        state: &mut State<'budget, '_>,
+        op: impl for<'b> FnOnce(
+            ValueRef<'b>,
+            &mut State<'budget, '_>,
+        ) -> Result<EvalValue<'b, 'budget>, Error>,
     ) -> Result<Self, Error> {
         match self {
             Self::Borrowed(value) => op(value, state),
@@ -87,26 +138,30 @@ impl EvalValue<'_> {
                 match op(other.view(&mut scratch), state)? {
                     EvalValue::Small(value) => Ok(Self::Small(value)),
                     EvalValue::Owned(value) => Ok(Self::Owned(value)),
-                    EvalValue::Borrowed(value) => Ok(Self::Owned(Rc::new(copy_value(
-                        value,
-                        &mut CopyBudget::new(),
-                        state,
-                    )?))),
+                    EvalValue::Borrowed(value) => {
+                        let footprint = CopyBudget::new().validate(value, state, Storage::Copy)?;
+                        let live = state.reserve_owned(footprint.bytes)?;
+                        Ok(Self::Owned(Rc::new(OwnedValue {
+                            value: clone_value(value),
+                            footprint,
+                            live,
+                        })))
+                    }
                 }
             }
         }
     }
 }
 
-struct Scope<'a> {
-    root: EvalValue<'a>,
-    dot: EvalValue<'a>,
-    parent: Option<&'a Scope<'a>>,
-    bindings: Vec<(&'a str, EvalValue<'a>)>,
+struct Scope<'a, 'budget> {
+    root: EvalValue<'a, 'budget>,
+    dot: EvalValue<'a, 'budget>,
+    parent: Option<&'a Scope<'a, 'budget>>,
+    bindings: Vec<(&'a str, EvalValue<'a, 'budget>)>,
 }
 
-impl<'a> Scope<'a> {
-    fn root(dot: EvalValue<'a>) -> Self {
+impl<'a, 'budget> Scope<'a, 'budget> {
+    fn root(dot: EvalValue<'a, 'budget>) -> Self {
         Self {
             root: dot.clone(),
             dot,
@@ -115,7 +170,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn child(parent: &'a Self, dot: EvalValue<'a>) -> Self {
+    fn child(parent: &'a Self, dot: EvalValue<'a, 'budget>) -> Self {
         Self {
             root: parent.root.clone(),
             dot,
@@ -124,7 +179,11 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn variable(&self, name: &str, state: &mut State<'_, '_>) -> Result<EvalValue<'a>, Error> {
+    fn variable(
+        &self,
+        name: &str,
+        state: &mut State<'_, '_>,
+    ) -> Result<EvalValue<'a, 'budget>, Error> {
         let mut next = Some(self);
         while let Some(scope) = next {
             state.node()?;
@@ -140,10 +199,11 @@ impl<'a> Scope<'a> {
     }
 }
 
-struct State<'template, 'options> {
+struct State<'budget, 'options> {
     options: RenderOptions<'options>,
-    functions: &'template FuncMap,
-    definitions: &'template BTreeMap<String, Vec<Part>>,
+    functions: &'budget FuncMap,
+    definitions: &'budget BTreeMap<String, Vec<Part>>,
+    live_bytes: &'budget Cell<usize>,
     iterations: usize,
     calls: usize,
     expansions: usize,
@@ -151,7 +211,26 @@ struct State<'template, 'options> {
     output: String,
 }
 
-impl State<'_, '_> {
+impl<'budget> State<'budget, '_> {
+    fn live_reservation(&self) -> LiveBytes<'budget> {
+        LiveBytes {
+            remaining: self.live_bytes,
+            reserved: 0,
+        }
+    }
+
+    fn reserve_owned(&self, bytes: usize) -> Result<LiveBytes<'budget>, Error> {
+        const RC_OVERHEAD: usize =
+            size_of::<OwnedValue<'_>>() - VALUE_BYTES + 2 * size_of::<usize>();
+        let mut live = self.live_reservation();
+        live.reserve(
+            bytes
+                .checked_add(RC_OVERHEAD)
+                .ok_or(Error::ResourceLimitExceeded)?,
+        )?;
+        Ok(live)
+    }
+
     fn depth(&self, depth: usize) -> Result<(), Error> {
         self.cancelled()?;
         if depth > self.options.max_nesting_depth.min(HARD_DEPTH) {
@@ -167,6 +246,13 @@ impl State<'_, '_> {
     fn node(&mut self) -> Result<(), Error> {
         self.cancelled()?;
         charge(&mut self.evaluations, self.options.max_node_evaluations)
+    }
+
+    fn nodes(&mut self, count: usize) -> Result<(), Error> {
+        self.cancelled()?;
+        self.can_evaluate(count)?;
+        self.evaluations += count;
+        Ok(())
     }
 
     fn can_evaluate(&self, count: usize) -> Result<(), Error> {
@@ -195,7 +281,7 @@ impl State<'_, '_> {
         Ok(())
     }
 
-    fn print(&mut self, value: &EvalValue<'_>, depth: usize) -> Result<(), Error> {
+    fn print(&mut self, value: &EvalValue<'_, '_>, depth: usize) -> Result<(), Error> {
         value::render(value.view(&mut Value::Null), |event| match event {
             Event::Node(child_depth) => {
                 self.depth(depth + child_depth)?;
@@ -226,10 +312,12 @@ pub(super) fn render(
     values: &BTreeMap<String, Value>,
     options: RenderOptions<'_>,
 ) -> Result<String, Error> {
+    let live_bytes = Cell::new(options.max_live_value_bytes);
     let mut state = State {
         options,
         functions: &template.functions,
         definitions: &template.templates,
+        live_bytes: &live_bytes,
         iterations: 0,
         calls: 0,
         expansions: 0,
@@ -241,10 +329,10 @@ pub(super) fn render(
     Ok(state.output)
 }
 
-fn render_parts<'a>(
+fn render_parts<'a, 'budget>(
     parts: &'a [Part],
-    mut scope: Scope<'a>,
-    state: &mut State<'_, '_>,
+    mut scope: Scope<'a, 'budget>,
+    state: &mut State<'budget, '_>,
     depth: usize,
 ) -> Result<(), Error> {
     state.depth(depth)?;
@@ -325,13 +413,13 @@ fn render_parts<'a>(
     Ok(())
 }
 
-fn range(
+fn range<'budget>(
     values: ValueRef<'_>,
     declaration: Option<&RangeDeclaration>,
     body: &[Part],
     empty: &[Part],
-    scope: &Scope<'_>,
-    state: &mut State<'_, '_>,
+    scope: &Scope<'_, 'budget>,
+    state: &mut State<'budget, '_>,
     depth: usize,
 ) -> Result<(), Error> {
     let mut run = |value, key: RangeKey<'_>| {
@@ -373,7 +461,7 @@ enum RangeKey<'a> {
 }
 
 impl<'a> RangeKey<'a> {
-    fn value(self) -> Result<EvalValue<'a>, Error> {
+    fn value<'budget>(self) -> Result<EvalValue<'a, 'budget>, Error> {
         Ok(match self {
             Self::Position(index) => EvalValue::Small(Small::Int(
                 i64::try_from(index).map_err(|_| Error::ResourceLimitExceeded)?,
@@ -384,12 +472,12 @@ impl<'a> RangeKey<'a> {
 }
 
 impl Expression {
-    fn evaluate<'a>(
+    fn evaluate<'a, 'budget>(
         &'a self,
-        scope: &Scope<'a>,
-        state: &mut State<'_, '_>,
+        scope: &Scope<'a, 'budget>,
+        state: &mut State<'budget, '_>,
         depth: usize,
-    ) -> Result<EvalValue<'a>, Error> {
+    ) -> Result<EvalValue<'a, 'budget>, Error> {
         state.depth(depth)?;
         let mut piped = None;
         for stage in &self.stages {
@@ -401,12 +489,12 @@ impl Expression {
 }
 
 impl Argument {
-    fn evaluate<'a>(
+    fn evaluate<'a, 'budget>(
         &'a self,
-        scope: &Scope<'a>,
-        state: &mut State<'_, '_>,
+        scope: &Scope<'a, 'budget>,
+        state: &mut State<'budget, '_>,
         depth: usize,
-    ) -> Result<EvalValue<'a>, Error> {
+    ) -> Result<EvalValue<'a, 'budget>, Error> {
         state.node()?;
         match self {
             Self::Literal(value) => Ok(EvalValue::Borrowed(ValueRef::Value(value))),
@@ -429,13 +517,13 @@ impl Argument {
 }
 
 impl Invocation {
-    fn evaluate<'a>(
+    fn evaluate<'a, 'budget>(
         &'a self,
-        scope: &Scope<'a>,
-        piped: Option<EvalValue<'a>>,
-        state: &mut State<'_, '_>,
+        scope: &Scope<'a, 'budget>,
+        piped: Option<EvalValue<'a, 'budget>>,
+        state: &mut State<'budget, '_>,
         depth: usize,
-    ) -> Result<EvalValue<'a>, Error> {
+    ) -> Result<EvalValue<'a, 'budget>, Error> {
         let mut scratch = Value::Null;
         let receiver;
         let (name, implicit) = match &self.head {
@@ -454,36 +542,48 @@ impl Invocation {
         charge(&mut state.calls, state.options.max_function_calls)?;
         let count = self.arguments.len() + usize::from(piped.is_some());
         if let Some(function) = state.functions.get(name) {
+            let count = count + usize::from(implicit.is_some());
             state.can_evaluate(count)?;
-            let mut owned = Vec::with_capacity(count + usize::from(implicit.is_some()));
+            let slots = count
+                .checked_mul(VALUE_BYTES)
+                .ok_or(Error::ResourceLimitExceeded)?;
+            if slots > MAX_COPY_BYTES {
+                return Err(Error::ResourceLimitExceeded);
+            }
+            let mut live = state.live_reservation();
+            live.reserve(slots)?;
+            let mut owned = Vec::with_capacity(count);
             let mut budget = CopyBudget::new();
             if let Some(receiver) = implicit {
-                owned.push(copy_value(ValueRef::Value(receiver), &mut budget, state)?);
+                owned.push(copy_argument(
+                    ValueRef::Value(receiver),
+                    &mut budget,
+                    &mut live,
+                    state,
+                )?);
             }
             for argument in &self.arguments {
-                owned.push(
-                    argument
-                        .evaluate(scope, state, depth)?
-                        .into_value(&mut budget, state)?,
-                );
+                owned.push(argument.evaluate(scope, state, depth)?.into_value(
+                    &mut budget,
+                    &mut live,
+                    state,
+                )?);
             }
             if let Some(value) = piped {
-                owned.push(value.into_value(&mut budget, state)?);
+                owned.push(value.into_value(&mut budget, &mut live, state)?);
             }
             state.cancelled()?;
             let result = function(&owned)?;
-            if let Err(error) = CopyBudget::new().validate(ValueRef::Value(&result), state) {
-                drop_iteratively(result);
-                return Err(error);
-            }
-            return Ok(EvalValue::Owned(Rc::new(result)));
+            drop(owned);
+            drop(live);
+            return own_callback_result(result, state);
         }
         if implicit.is_some() {
             return Err(Error::UnknownFunction(name.into()));
         }
         let mut arguments = self.arguments.iter();
         let mut piped = piped;
-        let mut next = |state: &mut State<'_, '_>| -> Result<EvalValue<'a>, Error> {
+        let mut next = |state: &mut State<'budget, '_>| -> Result<EvalValue<'a, 'budget>, Error> {
             if let Some(argument) = arguments.next() {
                 argument.evaluate(scope, state, depth)
             } else if let Some(piped) = piped.take() {
@@ -497,12 +597,12 @@ impl Invocation {
     }
 }
 
-fn builtin<'a>(
+fn builtin<'a, 'budget>(
     name: &str,
     count: usize,
-    next: &mut impl FnMut(&mut State<'_, '_>) -> Result<EvalValue<'a>, Error>,
-    state: &mut State<'_, '_>,
-) -> Result<EvalValue<'a>, Error> {
+    next: &mut impl FnMut(&mut State<'budget, '_>) -> Result<EvalValue<'a, 'budget>, Error>,
+    state: &mut State<'budget, '_>,
+) -> Result<EvalValue<'a, 'budget>, Error> {
     use Ordering::{Equal, Greater, Less};
     let boolean = |value| Ok(EvalValue::Small(Small::Bool(value)));
     let invalid = || Error::UnsupportedAction(format!("{name} received {count} arguments"));
@@ -575,11 +675,11 @@ fn builtin<'a>(
     }
 }
 
-fn lookup<'a>(
-    value: EvalValue<'a>,
+fn lookup<'a, 'budget>(
+    value: EvalValue<'a, 'budget>,
     path: &str,
-    state: &mut State<'_, '_>,
-) -> Result<EvalValue<'a>, Error> {
+    state: &mut State<'budget, '_>,
+) -> Result<EvalValue<'a, 'budget>, Error> {
     if path.is_empty() {
         return Ok(value);
     }
@@ -645,7 +745,10 @@ fn length(value: ValueRef<'_>) -> Result<usize, Error> {
     }
 }
 
-fn index<'a>(value: ValueRef<'a>, key: ValueRef<'_>) -> Result<EvalValue<'a>, Error> {
+fn index<'a, 'budget>(
+    value: ValueRef<'a>,
+    key: ValueRef<'_>,
+) -> Result<EvalValue<'a, 'budget>, Error> {
     if let Some(text) = text(value) {
         let position = position(key, text.len())?;
         return Ok(EvalValue::Small(Small::Uint(u64::from(
@@ -778,6 +881,26 @@ struct CopyBudget {
     bytes: usize,
 }
 
+struct Footprint {
+    bytes: usize,
+    nodes: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Storage {
+    Copy,
+    Owned,
+}
+
+impl Storage {
+    fn text_bytes(self, text: &String) -> usize {
+        match self {
+            Self::Copy => text.len(),
+            Self::Owned => text.capacity(),
+        }
+    }
+}
+
 enum Children<'a> {
     List(std::slice::Iter<'a, Value>),
     Map(std::collections::btree_map::Iter<'a, String, Value>),
@@ -803,40 +926,54 @@ impl CopyBudget {
         &mut self,
         mut current: ValueRef<'_>,
         state: &mut State<'_, '_>,
-    ) -> Result<(), Error> {
+        storage: Storage,
+    ) -> Result<Footprint, Error> {
+        let initial_bytes = self.bytes;
+        let initial_evaluations = state.evaluations;
         let mut stack = Vec::new();
         loop {
             state.depth(stack.len())?;
             state.node()?;
-            self.bytes(std::mem::size_of::<Value>())?;
+            self.bytes(VALUE_BYTES)?;
             match current {
                 ValueRef::String(text) => self.bytes(text.len())?,
                 ValueRef::Map(values) | ValueRef::Value(Value::Map(values)) => {
                     stack.push(Children::Map(values.iter()));
                 }
                 ValueRef::Value(value) => match value {
-                    Value::List(values) => stack.push(Children::List(values.iter())),
+                    Value::List(values) => {
+                        if matches!(storage, Storage::Owned) {
+                            self.bytes(
+                                (values.capacity() - values.len()).saturating_mul(VALUE_BYTES),
+                            )?;
+                        }
+                        stack.push(Children::List(values.iter()));
+                    }
                     Value::Object { display, members } => {
-                        self.bytes(display.len())?;
+                        self.bytes(storage.text_bytes(display))?;
                         stack.push(Children::Map(members.iter()));
                     }
                     Value::Method { helper, receiver } => {
-                        self.bytes(helper.len())?;
+                        self.bytes(storage.text_bytes(helper))?;
                         stack.push(Children::Receiver(Some(receiver)));
                     }
-                    Value::String(text) => self.bytes(text.len())?,
+                    Value::String(text) => self.bytes(storage.text_bytes(text))?,
                     _ => {}
                 },
             }
             loop {
                 let Some(frame) = stack.last_mut() else {
-                    return Ok(());
+                    return Ok(Footprint {
+                        bytes: initial_bytes - self.bytes,
+                        nodes: state.evaluations - initial_evaluations,
+                    });
                 };
                 let next = match frame {
                     Children::List(iter) => iter.next(),
                     Children::Map(iter) => {
                         if let Some((key, value)) = iter.next() {
-                            self.bytes(key.len())?;
+                            self.bytes(size_of::<String>())?;
+                            self.bytes(storage.text_bytes(key))?;
                             Some(value)
                         } else {
                             None
@@ -854,17 +991,49 @@ impl CopyBudget {
     }
 }
 
-fn copy_value(
+fn copy_argument(
     value: ValueRef<'_>,
     budget: &mut CopyBudget,
+    live: &mut LiveBytes<'_>,
     state: &mut State<'_, '_>,
 ) -> Result<Value, Error> {
-    budget.validate(value, state)?;
-    Ok(match value {
+    let footprint = budget.validate(value, state, Storage::Copy)?;
+    live.reserve(footprint.bytes - VALUE_BYTES)?;
+    Ok(clone_value(value))
+}
+
+fn clone_value(value: ValueRef<'_>) -> Value {
+    match value {
         ValueRef::Value(value) => value.clone(),
         ValueRef::Map(values) => Value::Map(values.clone()),
         ValueRef::String(value) => Value::String(value.into()),
-    })
+    }
+}
+
+fn own_callback_result<'budget, 'a>(
+    value: Value,
+    state: &mut State<'budget, '_>,
+) -> Result<EvalValue<'a, 'budget>, Error> {
+    let mut budget = CopyBudget {
+        bytes: MAX_COPY_BYTES.min(state.live_bytes.get()),
+    };
+    let reserved = budget
+        .validate(ValueRef::Value(&value), state, Storage::Owned)
+        .and_then(|footprint| {
+            let live = state.reserve_owned(footprint.bytes)?;
+            Ok((footprint, live))
+        });
+    match reserved {
+        Ok((footprint, live)) => Ok(EvalValue::Owned(Rc::new(OwnedValue {
+            value,
+            footprint,
+            live,
+        }))),
+        Err(error) => {
+            drop_iteratively(value);
+            Err(error)
+        }
+    }
 }
 
 fn drop_iteratively(mut value: Value) {

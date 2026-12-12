@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use crate::{Error, Value};
+use crate::{Error, Limits, Value};
 
 /// A single checked text sink for helpers that expand or aggregate text.
 pub(crate) struct TextBuffer {
@@ -58,6 +58,47 @@ pub(crate) fn bounded_text(value: &Value, limit: usize) -> Result<Cow<'_, str>, 
     Ok(Cow::Owned(out.finish()))
 }
 
+/// Accounts for all rendered keys in one collection operation. Even an empty
+/// key costs a work unit. Nonempty keys also charge each rendered byte,
+/// including collection syntax and scalar formatting.
+pub(crate) struct KeyBudget<'a> {
+    limits: &'a Limits,
+    bytes: usize,
+    work: usize,
+}
+
+impl<'a> KeyBudget<'a> {
+    pub(crate) fn new(limits: &'a Limits) -> Self {
+        Self {
+            limits,
+            bytes: limits.max_bytes,
+            work: limits.max_work,
+        }
+    }
+
+    pub(crate) fn check_count(&self, count: usize) -> Result<(), Error> {
+        if count > self.work {
+            return Err(crate::limit("key work", self.limits.max_work));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn render<'v>(&mut self, value: &'v Value) -> Result<Cow<'v, str>, Error> {
+        self.check_count(1)?;
+        self.work -= 1;
+        let text = bounded_text(value, self.bytes.min(self.work)).map_err(|_| {
+            if self.work < self.bytes {
+                crate::limit("key work", self.limits.max_work)
+            } else {
+                crate::limit("key bytes", self.limits.max_bytes)
+            }
+        })?;
+        self.bytes -= text.len();
+        self.work -= text.len();
+        Ok(text)
+    }
+}
+
 /// Renders an argument the way Go's `fmt.Sprint` would for a string helper.
 ///
 /// A list and a map are refused rather than rendered, because `upper (list 1 2)`
@@ -105,21 +146,25 @@ pub(crate) fn integer(helper: &str, value: &Value) -> Result<i64, Error> {
     }
 }
 
-/// Coerces an argument to a float, following Go's rules.
+/// Coerces a finite arithmetic operand, following Go's numeric coercions.
 pub(crate) fn float(helper: &str, value: &Value) -> Result<f64, Error> {
-    match value {
+    let number = match value {
         #[allow(clippy::cast_precision_loss)]
-        Value::Int(number) => Ok(*number as f64),
+        Value::Int(number) => *number as f64,
         #[allow(clippy::cast_precision_loss)]
-        Value::Uint(number) => Ok(*number as f64),
-        Value::Float(number) => Ok(*number),
-        Value::Bool(flag) => Ok(if *flag { 1.0 } else { 0.0 }),
+        Value::Uint(number) => *number as f64,
+        Value::Float(number) => *number,
+        Value::Bool(flag) => f64::from(u8::from(*flag)),
         Value::String(text) => text
             .trim()
             .parse::<f64>()
-            .map_err(|_| crate::invalid(helper, "expects a number")),
-        _ => Err(crate::invalid(helper, "expects a number")),
+            .map_err(|_| crate::invalid(helper, "expects a number"))?,
+        _ => return Err(crate::invalid(helper, "expects a number")),
+    };
+    if !number.is_finite() {
+        return Err(crate::invalid(helper, "expects a finite number"));
     }
+    Ok(number)
 }
 
 /// Coerces an argument to a list, accepting a scalar as one element.

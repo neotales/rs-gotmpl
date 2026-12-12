@@ -166,6 +166,111 @@ fn integer_overflow_and_zero_division_are_distinct() {
 }
 
 #[test]
+fn float_arithmetic_rejects_nonfinite_operands_before_division() {
+    for operand in [
+        Value::Float(f64::NAN),
+        Value::Float(f64::INFINITY),
+        Value::Float(f64::NEG_INFINITY),
+        text("inf"),
+        text("-inf"),
+        text("1e999"),
+    ] {
+        assert!(matches!(
+            call("divf", &[Value::Int(1), operand]),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+    assert_eq!(
+        call("divf", &[Value::Int(1), text("2")]),
+        Ok(Value::Float(0.5))
+    );
+}
+
+#[test]
+fn regex_match_counts_validate_bounds_before_truncating() {
+    for helper in [
+        "regexFindAll",
+        "mustRegexFindAll",
+        "regexSplit",
+        "mustRegexSplit",
+    ] {
+        for count in [
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(9_223_372_036_854_775_808.0),
+            Value::Float(-1e20),
+            text("9.223372036854776e18"),
+            text("-1e20"),
+            text("-9223372036854775809"),
+        ] {
+            assert!(matches!(
+                call(helper, &[text("a"), text("aaa"), count]),
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+    }
+    for (count, expected) in [(Value::Float(-1.9), 3), (text("2.9"), 2)] {
+        assert_eq!(
+            call("regexFindAll", &[text("a"), text("aaa"), count]),
+            Ok(Value::List(vec![text("a"); expected]))
+        );
+    }
+}
+
+#[test]
+fn sort_alpha_bounds_rendered_keys_and_collection_work() {
+    let mut limits = Limits::new();
+    limits.max_bytes = 8;
+    let context = Context::new().with_limits(limits);
+    let values = Value::List(vec![Value::Int(12345), Value::Int(67890)]);
+    is_limit(call_with("sortAlpha", &[values], &context));
+    is_limit(call_with("sortAlpha", &[Value::Int(123_456_789)], &context));
+
+    limits.max_work = 4;
+    let context = Context::new().with_limits(limits);
+    is_limit(call_with(
+        "sortAlpha",
+        &[Value::List(vec![text(""); 5])],
+        &context,
+    ));
+    is_limit(call_with(
+        "sortAlpha",
+        &[Value::List(vec![Value::Int(12345)])],
+        &context,
+    ));
+}
+
+#[test]
+fn dictionary_key_coercions_share_byte_and_work_budgets() {
+    let mut limits = Limits::new();
+    limits.max_bytes = 8;
+    let context = Context::new().with_limits(limits);
+    let map = Value::Map(BTreeMap::new());
+    let key = Value::List(vec![Value::Int(123_456_789)]);
+    for (helper, args) in [
+        ("dict", vec![key.clone()]),
+        ("get", vec![map.clone(), key.clone()]),
+        ("hasKey", vec![key.clone(), map.clone()]),
+        ("set", vec![map.clone(), key.clone(), Value::Null]),
+        ("unset", vec![map.clone(), key.clone()]),
+        ("pluck", vec![key.clone(), map.clone()]),
+        ("dig", vec![key.clone(), Value::Null, map.clone()]),
+        ("omit", vec![map.clone(), key]),
+        (
+            "pick",
+            vec![map.clone(), Value::Int(12345), Value::Int(67890)],
+        ),
+    ] {
+        is_limit(call_with(helper, &args, &context));
+    }
+
+    limits.max_work = 5;
+    let context = Context::new().with_limits(limits);
+    is_limit(call_with("get", &[map, Value::Int(12345)], &context));
+}
+
+#[test]
 fn json_is_strict_at_both_boundaries() {
     for helper in ["toJson", "toPrettyJson", "toRawJson"] {
         for nonfinite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

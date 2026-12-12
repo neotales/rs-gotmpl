@@ -20,16 +20,18 @@ cargo add neotales-sprig
 Lists and dictionaries stay typed until you render them.
 
 ```rust
-use neotales_sprig::{Value, call};
+use neotales_sprig::{Error, Value, call};
 
-assert_eq!(call("upper", &[Value::String("acme".into())])?.render(), "ACME");
+fn main() -> Result<(), Error> {
+    assert_eq!(call("upper", &[Value::String("acme".into())])?.render(), "ACME");
 
-let list = call("list", &[Value::Int(2), Value::Int(3)])?;
-assert_eq!(call("join", &[Value::String("-".into()), list])?.render(), "2-3");
+    let list = call("list", &[Value::Int(2), Value::Int(3)])?;
+    assert_eq!(call("join", &[Value::String("-".into()), list])?.render(), "2-3");
 
-let settings = call("dict", &[Value::String("replicas".into()), Value::Int(3)])?;
-assert_eq!(call("get", &[settings, Value::String("replicas".into())])?, Value::Int(3));
-# Ok::<(), neotales_sprig::Error>(())
+    let settings = call("dict", &[Value::String("replicas".into()), Value::Int(3)])?;
+    assert_eq!(call("get", &[settings, Value::String("replicas".into())])?, Value::Int(3));
+    Ok(())
+}
 ```
 
 **Supply a fallback.** `default` requires a fallback, takes an optional value

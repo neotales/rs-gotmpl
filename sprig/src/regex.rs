@@ -379,24 +379,41 @@ fn quote_meta(helper: &str, arguments: &[Value], context: &Context<'_>) -> Resul
 /// value that is not a number at all is refused rather than read as zero, because
 /// a silent zero would answer a different question than the author asked.
 fn match_count(helper: &str, value: &Value) -> Result<i64, Error> {
+    let from_float = |number: f64| {
+        crate::truncated_i64(number).ok_or_else(|| invalid(helper, "match count out of range"))
+    };
     match value {
         Value::Bool(flag) => Ok(i64::from(*flag)),
         Value::Int(number) => Ok(*number),
         Value::Uint(number) => {
             i64::try_from(*number).map_err(|_| invalid(helper, "match count out of range"))
         }
-        #[allow(clippy::cast_possible_truncation)]
-        Value::Float(number) if number.is_finite() => Ok(number.trunc() as i64),
+        Value::Float(number) => from_float(*number),
         Value::String(text) => {
             let trimmed = text.trim();
-            if let Ok(count) = trimmed.parse::<i64>() {
-                return Ok(count);
+            match trimmed.parse::<i64>() {
+                Ok(count) => return Ok(count),
+                // Do not let float rounding turn an overflowing integer
+                // spelling (e.g. i64::MIN - 1) into a valid count.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                    ) && trimmed
+                        .strip_prefix(['-', '+'])
+                        .unwrap_or(trimmed)
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit()) =>
+                {
+                    return Err(invalid(helper, "match count out of range"));
+                }
+                Err(_) => {}
             }
-            match trimmed.parse::<f64>() {
-                #[allow(clippy::cast_possible_truncation)]
-                Ok(count) if count.is_finite() => Ok(count.trunc() as i64),
-                _ => Err(invalid(helper, "invalid match count")),
-            }
+            from_float(
+                trimmed
+                    .parse::<f64>()
+                    .map_err(|_| invalid(helper, "invalid match count"))?,
+            )
         }
         _ => Err(invalid(helper, "invalid match count")),
     }

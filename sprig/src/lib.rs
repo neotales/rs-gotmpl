@@ -310,9 +310,10 @@ impl Value {
 
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn truncated_i64(value: f64) -> Option<i64> {
-    (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
-        .contains(&value)
-        .then_some(value as i64)
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+        return None;
+    }
+    Some(value as i64)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -551,6 +552,7 @@ pub fn call_with(name: &str, arguments: &[Value], context: &Context<'_>) -> Resu
             | "mergeOverwrite"
             | "mustMerge"
             | "mustMergeOverwrite"
+            | "sortAlpha"
     );
     check_value_budget(arguments, limits, 0, structural_work)?;
     // The order is the order in which the reference registers them, so a name

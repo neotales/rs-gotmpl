@@ -24,31 +24,32 @@ as its last argument.
 use std::collections::BTreeMap;
 use neotales_gotmpl::{Error, FuncMap, RenderOptions, Template, Value};
 
-let mut functions = FuncMap::new();
-functions.register("image", |args| match args {
-    [Value::String(tag)] => Ok(Value::String(format!("example/api:{tag}"))),
-    _ => Err(Error::function("image", "expected an image tag")),
-});
+fn main() -> Result<(), Error> {
+    let mut functions = FuncMap::new();
+    functions.register("image", |args| match args {
+        [Value::String(tag)] => Ok(Value::String(format!("example/api:{tag}"))),
+        _ => Err(Error::function("image", "expected an image tag")),
+    });
 
-let template = Template::parse(
-    "image: {{ .tag | image }}\nreplicas: {{ .replicas }}\n"
-)?.with_funcs(functions);
-let values = BTreeMap::from([
-    ("tag".into(), Value::String("v1.2.3".into())),
-    ("replicas".into(), Value::Int(3)),
-]);
-let options = RenderOptions::new()
-    .with_max_output_length(128)
-    .with_max_node_evaluations(100);
-assert_eq!(
-    template.render_typed_with_options(&values, options)?,
-    "image: example/api:v1.2.3\nreplicas: 3\n"
-);
-assert!(matches!(
-    template.render_typed_with_options(&values, options.with_max_output_length(4)),
-    Err(Error::ResourceLimitExceeded)
-));
-# Ok::<(), Error>(())
+    let template = Template::parse("image: {{ .tag | image }}\nreplicas: {{ .replicas }}\n")?
+        .with_funcs(functions);
+    let values = BTreeMap::from([
+        ("tag".into(), Value::String("v1.2.3".into())),
+        ("replicas".into(), Value::Int(3)),
+    ]);
+    let options = RenderOptions::new()
+        .with_max_output_length(128)
+        .with_max_node_evaluations(100);
+    assert_eq!(
+        template.render_typed_with_options(&values, options)?,
+        "image: example/api:v1.2.3\nreplicas: 3\n"
+    );
+    assert!(matches!(
+        template.render_typed_with_options(&values, options.with_max_output_length(4)),
+        Err(Error::ResourceLimitExceeded)
+    ));
+    Ok(())
+}
 ```
 
 **Choose how to handle missing fields.** Strict lookup is the default. `Null` lets
@@ -90,9 +91,12 @@ See the [Sprig bridge README](https://github.com/neotales/rs-gotmpl/blob/dev/got
 to register a helper set.
 
 **Bound evaluation.** `ParseOptions` caps source bytes and nesting. `RenderOptions`
-caps output bytes, iterations, calls, template expansions, evaluations, and depth.
-Cancellation is cooperative. Host callbacks must manage their own work, allocation,
-and side effects. The engine performs no I/O and does not escape output for HTML.
+caps output bytes, estimated live owned value bytes, iterations, calls, template
+expansions, evaluations, and depth. The live value budget counts unprinted helper
+results while they are held by the engine. It does not count borrowed input or
+allocations made inside callbacks before they return. Cancellation is cooperative.
+Host callbacks must manage their own work, allocation, and side effects. The
+engine performs no I/O and does not escape output for HTML.
 
 | Area | 0.1.0 behavior |
 | --- | --- |
