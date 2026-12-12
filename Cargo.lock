@@ -3,14 +3,6 @@
 version = 4
 
 [[package]]
-name = "adapter"
-version = "0.0.0-alpha.0"
-dependencies = [
- "neotales-gotmpl",
- "neotales-sprig",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -24,9 +16,13 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "neotales-gotmpl"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
+
+[[package]]
+name = "neotales-gotmpl-sprig"
+version = "0.1.0"
 dependencies = [
- "adapter",
+ "neotales-gotmpl",
  "neotales-sprig",
  "serde",
  "serde_json",
@@ -34,11 +30,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-sprig"
-version = "0.0.0-alpha.2"
-dependencies = [
- "adapter",
- "neotales-gotmpl",
-]
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

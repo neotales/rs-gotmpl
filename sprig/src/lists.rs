@@ -15,7 +15,11 @@
 //! `Value::as_list`'s documented contract and what makes `append "a" "b"` and
 //! `append (list "a") "b"` spell the same two-element list.
 
-use crate::support::{any_text, integer, join_strings, list as list_of};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::support::{TextBuffer, any_text, bounded_text, integer, list as list_of};
 use crate::{Context, Error, Value, arity, invalid};
 
 /// Dispatches a lists helper.
@@ -38,13 +42,10 @@ fn dispatch(
     arguments: &[Value],
     context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
-    // No list helper reads the call site; the parameter is part of the
-    // signature every module shares.
-    let _ = context;
-    call(name, arguments)
+    call(name, arguments, context)
 }
 
-fn call(name: &str, arguments: &[Value]) -> Option<Result<Value, Error>> {
+fn call(name: &str, arguments: &[Value], context: &Context<'_>) -> Option<Result<Value, Error>> {
     let result = match name {
         // `List` collects its arguments into a list and checks nothing about
         // them, so zero arguments is an empty list rather than an error.
@@ -72,28 +73,19 @@ fn call(name: &str, arguments: &[Value]) -> Option<Result<Value, Error>> {
                 .filter(|value| !value.is_empty())
                 .collect()
         }),
-        // `Uniq` keeps the first of each equal run, so order is first-seen.
-        "uniq" => transform(name, arguments, |values| {
-            let mut seen: Vec<Value> = Vec::new();
-            for value in values {
-                if !seen.contains(&value) {
-                    seen.push(value);
-                }
-            }
-            seen
-        }),
+        "uniq" => unique(name, arguments, context),
         "append" | "push" => append(name, arguments),
         "prepend" => prepend(name, arguments),
-        "concat" => concat(name, arguments),
-        "has" => has(name, arguments),
-        "without" => without(name, arguments),
-        "join" => join(name, arguments),
+        "concat" => concat(name, arguments, context),
+        "has" => has(name, arguments, context),
+        "without" => without(name, arguments, context),
+        "join" => join(name, arguments, context.limits().max_bytes),
         "sortAlpha" => sort_alpha(name, arguments),
         "slice" => slice(name, arguments),
-        "chunk" => chunk(name, arguments),
-        "seq" => seq(name, arguments),
-        "until" => until(name, arguments),
-        "untilStep" => until_step(name, arguments),
+        "chunk" => chunk(name, arguments, context.limits()),
+        "seq" => seq(name, arguments, context),
+        "until" => until(name, arguments, context),
+        "untilStep" => until_step(name, arguments, context),
         _ => return None,
     };
     Some(result)
@@ -116,7 +108,12 @@ fn one(
     pick: impl Fn(&[Value]) -> Option<Value>,
 ) -> Result<Value, Error> {
     arity(name, arguments.len(), 1, Some(1))?;
-    Ok(pick(&list_of(&arguments[0])).unwrap_or(Value::Null))
+    let values = match &arguments[0] {
+        Value::List(values) => values.as_slice(),
+        Value::Null | Value::Method { .. } => &[],
+        value => std::slice::from_ref(value),
+    };
+    Ok(pick(values).unwrap_or(Value::Null))
 }
 
 /// Implements the helpers `Slice` writes: one argument, a list out.
@@ -151,18 +148,44 @@ fn prepend(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 }
 
 /// Implements `Concat`, which flattens one level of every argument.
-fn concat(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn concat(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity(name, arguments.len(), 1, None)?;
-    Ok(Value::List(arguments.iter().flat_map(list_of).collect()))
+    let mut out = Vec::new();
+    for arg in arguments {
+        let values = match arg {
+            Value::List(values) => values.as_slice(),
+            Value::Null | Value::Method { .. } => &[],
+            value => std::slice::from_ref(value),
+        };
+        if values.len() > context.limits().max_items.saturating_sub(1 + out.len()) {
+            return Err(Error::ResourceLimit {
+                resource: "items",
+                limit: context.limits().max_items,
+            });
+        }
+        out.extend_from_slice(values);
+    }
+    Ok(Value::List(out))
 }
 
 /// Implements `Has`: membership, comparing values the way `Equal` does.
-fn has(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn has(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity(name, arguments.len(), 2, Some(2))?;
     if arguments[1] == Value::Null {
         return Ok(Value::Bool(false));
     }
-    Ok(Value::Bool(list_of(&arguments[1]).contains(&arguments[0])))
+    let mut work = Work::new(context.limits().max_work);
+    let (needle, needle_units) = fingerprint(&arguments[0], &mut work)?;
+    for item in list_ref(&arguments[1]) {
+        let (digest, _) = fingerprint(item, &mut work)?;
+        if digest == needle {
+            work.charge(needle_units)?;
+            if item == &arguments[0] {
+                return Ok(Value::Bool(true));
+            }
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
 /// Implements `Without`, which is written in terms of `ListWithOthers`.
@@ -172,28 +195,149 @@ fn has(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 /// remove. With no list at all it is an error, which is the one place this
 /// module keeps `L`'s strictness, because a `without` with no list has no
 /// answer to give.
-fn without(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn without(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity(name, arguments.len(), 1, None)?;
     let index = arguments
         .iter()
         .position(|argument| matches!(argument, Value::List(_)))
         .ok_or_else(|| invalid(name, "expects a list argument"))?;
-    let excluded: Vec<&Value> = arguments
-        .iter()
-        .enumerate()
-        .filter(|(position, _)| *position != index)
-        .map(|(_, argument)| argument)
-        .collect();
+    let mut work = Work::new(context.limits().max_work);
+    let mut excluded = BTreeMap::new();
+    for item in arguments[..index].iter().chain(&arguments[index + 1..]) {
+        let (digest, _) = fingerprint(item, &mut work)?;
+        excluded.entry(digest).or_insert_with(Vec::new).push(item);
+    }
     let Value::List(values) = &arguments[index] else {
         return Err(invalid(name, "expects a list argument"));
     };
-    Ok(Value::List(
-        values
-            .iter()
-            .filter(|value| !excluded.contains(value))
-            .cloned()
-            .collect(),
-    ))
+    let mut out = Vec::new();
+    for item in values {
+        let (digest, units) = fingerprint(item, &mut work)?;
+        if !seen(&excluded, item, digest, units, &mut work)? {
+            out.push(item.clone());
+        }
+    }
+    Ok(Value::List(out))
+}
+
+fn list_ref(value: &Value) -> &[Value] {
+    match value {
+        Value::List(values) => values,
+        Value::Null | Value::Method { .. } => &[],
+        other => std::slice::from_ref(other),
+    }
+}
+
+fn unique(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
+    arity(name, arguments.len(), 1, Some(1))?;
+    let mut work = Work::new(context.limits().max_work);
+    let mut index = BTreeMap::new();
+    let mut out = Vec::new();
+    for item in list_ref(&arguments[0]) {
+        let (digest, units) = fingerprint(item, &mut work)?;
+        if !seen(&index, item, digest, units, &mut work)? {
+            index.entry(digest).or_insert_with(Vec::new).push(item);
+            out.push(item.clone());
+        }
+    }
+    Ok(Value::List(out))
+}
+
+struct Work {
+    remaining: usize,
+    limit: usize,
+}
+
+impl Work {
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            limit,
+        }
+    }
+
+    fn charge(&mut self, units: usize) -> Result<(), Error> {
+        self.remaining = self
+            .remaining
+            .checked_sub(units)
+            .ok_or_else(|| crate::limit("list comparison work", self.limit))?;
+        Ok(())
+    }
+}
+
+fn seen(
+    index: &BTreeMap<u64, Vec<&Value>>,
+    item: &Value,
+    digest: u64,
+    units: usize,
+    work: &mut Work,
+) -> Result<bool, Error> {
+    if let Some(candidates) = index.get(&digest) {
+        for candidate in candidates {
+            // Bound collision work as well. Equality visits at most the nodes
+            // and text bytes in the value we just fingerprinted.
+            work.charge(units)?;
+            if *candidate == item {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn fingerprint(value: &Value, work: &mut Work) -> Result<(u64, usize), Error> {
+    let mut digest = DefaultHasher::new();
+    let before = work.remaining;
+    hash_value(value, &mut digest, work, 0)?;
+    Ok((digest.finish(), before - work.remaining))
+}
+
+fn hash_value(
+    value: &Value,
+    digest: &mut DefaultHasher,
+    work: &mut Work,
+    depth: usize,
+) -> Result<(), Error> {
+    if depth > crate::MAX_VALUE_DEPTH {
+        return Err(crate::limit("value depth", crate::MAX_VALUE_DEPTH));
+    }
+    work.charge(1)?;
+    std::mem::discriminant(value).hash(digest);
+    match value {
+        Value::Null => {}
+        Value::Bool(flag) => flag.hash(digest),
+        Value::Int(n) => n.hash(digest),
+        Value::Uint(n) => n.hash(digest),
+        Value::Float(n) => (if *n == 0.0 { 0 } else { n.to_bits() }).hash(digest),
+        Value::String(text) => hash_text(text, digest, work)?,
+        Value::List(items) => {
+            items.len().hash(digest);
+            for item in items {
+                hash_value(item, digest, work, depth + 1)?;
+            }
+        }
+        Value::Map(items) | Value::Object { members: items, .. } => {
+            if let Value::Object { display, .. } = value {
+                hash_text(display, digest, work)?;
+            }
+            items.len().hash(digest);
+            for (key, item) in items {
+                hash_text(key, digest, work)?;
+                hash_value(item, digest, work, depth + 1)?;
+            }
+        }
+        Value::Method { helper, receiver } => {
+            hash_text(helper, digest, work)?;
+            hash_value(receiver, digest, work, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn hash_text(text: &str, digest: &mut DefaultHasher, work: &mut Work) -> Result<(), Error> {
+    work.charge(text.len())?;
+    text.hash(digest);
+    Ok(())
 }
 
 /// Implements `Join`.
@@ -202,20 +346,28 @@ fn without(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 /// `values.Where(static x => !x.IsNull)` does. A null argument is the empty
 /// string and any other scalar is its own text, which is what makes
 /// `join ", " (split "," .name)` work on a field that is not a list.
-fn join(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn join(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
     arity(name, arguments.len(), 2, Some(2))?;
-    let separator = any_text(&arguments[0]);
-    let values = match &arguments[1] {
-        Value::List(values) => values,
-        Value::Null => return Ok(Value::String(String::new())),
-        other => return Ok(Value::String(any_text(other))),
+    let Value::List(values) = &arguments[1] else {
+        return Ok(Value::String(if matches!(arguments[1], Value::Null) {
+            String::new()
+        } else {
+            bounded_text(&arguments[1], limit)?.into_owned()
+        }));
     };
-    let present: Vec<Value> = values
+    let separator = bounded_text(&arguments[0], limit)?;
+    let mut out = TextBuffer::new(limit);
+    for (index, value) in values
         .iter()
         .filter(|value| !matches!(value, Value::Null))
-        .cloned()
-        .collect();
-    Ok(Value::String(join_strings(&present, &separator)))
+        .enumerate()
+    {
+        if index != 0 {
+            out.write_str(&separator).map_err(|_| out.error())?;
+        }
+        value.write_rendered(&mut out).map_err(|_| out.error())?;
+    }
+    Ok(Value::String(out.finish()))
 }
 
 /// Implements `SortAlpha`, ordering by rendered text with `StringComparer.Ordinal`.
@@ -258,14 +410,22 @@ fn slice(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 }
 
 /// Implements `Chunk`, which refuses a size below one instead of looping.
-fn chunk(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn chunk(name: &str, arguments: &[Value], limits: &crate::Limits) -> Result<Value, Error> {
     arity(name, arguments.len(), 2, Some(2))?;
     let size = integer(name, &arguments[0])?;
     if size < 1 {
         return Err(invalid(name, "expects a positive chunk size"));
     }
     let size = usize::try_from(size).unwrap_or(usize::MAX);
-    let values = list_of(&arguments[1]);
+    let values = list_ref(&arguments[1]);
+    if !values.is_empty() {
+        let extra = if matches!(arguments[1], Value::List(_)) {
+            values.len().div_ceil(size)
+        } else {
+            2
+        };
+        crate::check_value_budget(&arguments[1..], limits, extra, false)?;
+    }
     Ok(Value::List(
         values
             .chunks(size)
@@ -281,7 +441,7 @@ fn chunk(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 /// `{{ seq 2 6 | len }}` counts those nine characters. Anything but one to
 /// three arguments is the empty string rather than an error, which is what
 /// makes `{{ seq }}` and `{{ seq 0 1 2 3 }}` render nothing at all.
-fn seq(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn seq(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     // Not an arity error: `Seq` answers the empty string for anything but one
     // to three arguments, and two fixtures write exactly that.
     if !(1..=3).contains(&arguments.len()) {
@@ -306,29 +466,37 @@ fn seq(name: &str, arguments: &[Value]) -> Result<Value, Error> {
     }
     // The walk is the shape of `NumbersInclusive`, so the end value is included
     // when the step lands on it and the walk stops one step past it otherwise.
-    let mut values: Vec<String> = Vec::new();
-    let mut value = start;
-    while if step > 0 { value <= end } else { value >= end } {
-        if values.len() == MAX_SEQUENCE {
-            return Err(sequence_too_long(name));
-        }
-        values.push(value.to_string());
-        value = value.saturating_add(step);
+    let count = ((i128::from(end) - i128::from(start)).abs() / i128::from(step).abs()) + 1;
+    let limit = context
+        .limits()
+        .max_items
+        .min(context.limits().max_work)
+        .min(MAX_SEQUENCE);
+    if count > limit as i128 {
+        return Err(crate::limit("sequence length", limit));
     }
-    Ok(Value::String(values.join(" ")))
+    let mut out = TextBuffer::new(context.limits().max_bytes);
+    for index in 0..count {
+        let value = i128::from(start) + index * i128::from(step);
+        if index != 0 {
+            out.write_char(' ').map_err(|_| out.error())?;
+        }
+        write!(out, "{value}").map_err(|_| out.error())?;
+    }
+    Ok(Value::String(out.finish()))
 }
 
 /// Implements `Until`, which counts from zero up to but excluding its argument.
-fn until(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn until(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity(name, arguments.len(), 1, Some(1))?;
     let stop = integer(name, &arguments[0])?;
-    numbers(name, 0, stop, if stop < 0 { -1 } else { 1 })
+    numbers(0, stop, if stop < 0 { -1 } else { 1 }, context)
 }
 
 /// Implements `UntilStep`, which counts from `start` up to but excluding `stop`.
 ///
 /// A zero step is the empty list rather than a walk that never moves.
-fn until_step(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn until_step(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity(name, arguments.len(), 3, Some(3))?;
     let start = integer(name, &arguments[0])?;
     let stop = integer(name, &arguments[1])?;
@@ -336,39 +504,44 @@ fn until_step(name: &str, arguments: &[Value]) -> Result<Value, Error> {
     if stride == 0 {
         return Ok(Value::List(Vec::new()));
     }
-    numbers(name, start, stop, stride)
+    numbers(start, stop, stride, context)
 }
 
 /// Implements `Numbers`: `start` up to but excluding `stop`, stepping by `step`.
 ///
 /// The caller has already rejected a zero step, which is what `UntilStep` does
-/// before it gets here, so the walk always moves. The step is saturated rather
-/// than added so that a run that would pass the largest `i64` stops instead of
-/// overflowing.
-#[allow(clippy::cast_precision_loss)] // A count of at most a million is exact in an `f64`.
-fn numbers(name: &str, start: i64, stop: i64, stride: i64) -> Result<Value, Error> {
-    let mut values: Vec<Value> = Vec::new();
-    let mut value = start;
-    while if stride > 0 {
-        value < stop
+/// before it gets here, so the walk always moves. Widening keeps the length
+/// and each element exact even when the endpoints span more than `i64::MAX`.
+fn numbers(start: i64, stop: i64, stride: i64, context: &Context<'_>) -> Result<Value, Error> {
+    let distance = if stride > 0 {
+        i128::from(stop) - i128::from(start)
     } else {
-        value > stop
-    } {
-        if values.len() == MAX_SEQUENCE {
-            return Err(sequence_too_long(name));
-        }
-        values.push(Value::Number(value as f64));
-        value = value.saturating_add(stride);
+        i128::from(start) - i128::from(stop)
+    };
+    let magnitude = i128::from(stride).abs();
+    let count = if distance <= 0 {
+        0
+    } else {
+        (distance + magnitude - 1) / magnitude
+    };
+    let limit = context
+        .limits()
+        .max_items
+        .saturating_sub(1)
+        .min(context.limits().max_work)
+        .min(MAX_SEQUENCE);
+    if count > limit as i128 {
+        return Err(crate::limit("sequence length", limit));
+    }
+    let capacity = usize::try_from(count).map_err(|_| crate::limit("sequence length", limit))?;
+    let mut values = Vec::with_capacity(capacity);
+    for index in 0..count {
+        let value = i128::from(start) + index * i128::from(stride);
+        values.push(Value::Int(
+            i64::try_from(value).map_err(|_| crate::invalid("sequence", "integer overflow"))?,
+        ));
     }
     Ok(Value::List(values))
-}
-
-/// Reports a counting helper that was asked for more values than [`MAX_SEQUENCE`].
-fn sequence_too_long(name: &str) -> Error {
-    invalid(
-        name,
-        format!("refuses to count more than {MAX_SEQUENCE} values"),
-    )
 }
 
 #[cfg(test)]
@@ -377,12 +550,24 @@ mod tests {
     use crate::{Context, Error, Value};
     use std::slice;
 
+    #[test]
+    fn sequence_stops_at_integer_endpoint() {
+        let result = DISPATCH(
+            "seq",
+            &[Value::Int(i64::MAX), Value::Int(i64::MAX)],
+            &Context::default(),
+        )
+        .expect("seq is registered")
+        .expect("one element fits");
+        assert_eq!(result, Value::String(i64::MAX.to_string()));
+    }
+
     fn s(value: &str) -> Value {
         Value::String(value.to_owned())
     }
 
     fn n(value: f64) -> Value {
-        Value::Number(value)
+        Value::Int(crate::truncated_i64(value).unwrap())
     }
 
     fn l(values: &[Value]) -> Value {
@@ -395,7 +580,7 @@ mod tests {
     }
 
     fn ok(name: &str, arguments: &[Value]) -> Value {
-        match super::call(name, arguments) {
+        match super::call(name, arguments, &crate::Context::default()) {
             Some(Ok(value)) => value,
             Some(Err(error)) => panic!("{name} returned an error: {error}"),
             None => panic!("{name} is not a lists helper"),
@@ -403,7 +588,7 @@ mod tests {
     }
 
     fn error(name: &str, arguments: &[Value]) -> Error {
-        match super::call(name, arguments) {
+        match super::call(name, arguments, &crate::Context::default()) {
             Some(Err(error)) => error,
             Some(Ok(value)) => panic!("{name} unexpectedly returned {}", value.render()),
             None => panic!("{name} is not a lists helper"),
@@ -691,13 +876,8 @@ mod tests {
         // try to build a list of nine quadrillion numbers before anything could
         // stop it. The bound is reported instead.
         let walk = error("until", &[n(9_007_199_254_740_992.0)]);
-        assert!(
-            walk.to_string().contains(&MAX_SEQUENCE.to_string()),
-            "{walk}"
-        );
-        // `seq` counts the same way, so it is bounded too. A step that would run
-        // past the largest `i64` saturates there, which ends the walk instead of
-        // wrapping around to the bottom of the range.
+        assert_eq!(walk, crate::limit("sequence length", MAX_SEQUENCE - 1));
+        // The widened index calculation also bounds the inclusive `seq` walk.
         let long = error("seq", &[n(0.0), n(9_007_199_254_740_992.0)]);
         assert!(
             long.to_string().contains(&MAX_SEQUENCE.to_string()),

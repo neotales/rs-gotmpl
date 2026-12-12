@@ -8,19 +8,11 @@
 //!
 //! # What "safe" means here
 //!
-//! Every helper is a pure function of its arguments and, for `env` and
-//! `expandenv`, of the template's own environment. Nothing reads the process
-//! environment, the filesystem, or a random source, so a rendered Compose file is
-//! the same on a laptop and in a pipeline. The reference's crypto and random
-//! helpers are therefore out of scope here: they would make a template
-//! non-reproducible, which is the opposite of what a Compose file needs.
-//!
-//! There is exactly one exception, and it is deliberate: `now` and `ago` read the
-//! clock. They are implemented rather than refused because a template written
-//! against the reference would otherwise fail on a name that exists, which is a
-//! worse outcome than a rendering that is not reproducible. `fixtures/sprig/
-//! out_of_scope.json` records them under `implemented_but_not_reproducible`, and
-//! a parity test checks that the exception is still exactly two names long.
+//! Helpers do not access the process environment, host clock, filesystem,
+//! network or randomness. `env` and `expandenv` use an injected environment;
+//! `now` and `ago` require an explicit UTC snapshot. [`Context`] provides both
+//! capabilities and finite per-call resource limits. Values and caller-authored
+//! `fail` messages can contain sensitive data.
 //!
 //! # Registering a set of helpers
 //!
@@ -32,9 +24,8 @@
 //!
 //! This crate is not a template engine and does not depend on one. An engine
 //! loads these helpers by naming them once and dispatching on the name through
-//! [`call`], the shape every helper set has: the README shows the whole loading
-//! step for `neotales-gotmpl`, and any other engine takes a `(name, function)`
-//! map built the same way.
+//! [`call`] or [`call_with`]. The `neotales-gotmpl-sprig` bridge owns integration
+//! with `neotales-gotmpl`.
 #![doc = include_str!("../README.md")]
 
 use std::fmt::Write as _;
@@ -59,7 +50,7 @@ mod support;
 mod types;
 mod urls;
 
-pub use context::Context;
+pub use context::{Context, Limits};
 pub use groups::{FunctionGroup, NONHERMETIC, group_names, hermetic_names};
 
 /// The signature every helper module dispatches through.
@@ -73,42 +64,20 @@ pub use quotes::quote;
 
 /// A value a template expression can produce.
 ///
-/// The distinction that matters is not string versus number but *how a number was
-/// written*, because Go's `text/template` tells an integer from a decimal and
-/// renders them differently. `{{ 3 }}` is `3`; `{{ 3.0 }}` is `3.0`. That is why
-/// this is [`Self::Number`] and [`Self::Float`] rather than one numeric variant.
+/// Integers retain every bit; floating-point values retain their distinct kind.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     /// A text value.
     String(String),
     /// A boolean, which is also what a Go template's truthiness rules are applied
     /// to when deciding which branch to take.
     Bool(bool),
-    /// A number from a JSON or YAML values file.
-    ///
-    /// Values files are full of numbers — `"replicas": 3`, `"port": 8080` — and
-    /// before this existed they could not be represented at all, so a template
-    /// over a realistic values file failed to parse. The number is kept as
-    /// `f64` because that is what JSON decodes to, and rendered the way Go
-    /// renders a `float64`.
-    ///
-    /// This is the *integer* case. A value that came from a decimal literal or
-    /// from a floating-point helper is [`Self::Float`] instead, because Go's
-    /// `text/template` tells them apart: `{{ kindOf 3 }}` is `int` and
-    /// `{{ kindOf 3.0 }}` is `float64`, and `{{ 3.0 }}` renders `3.0` where
-    /// `{{ 3 }}` renders `3`. A single `f64` cannot carry that, and a template
-    /// that used `kindOf` to choose a numeric type would get the wrong answer.
-    ///
-    /// This is the *integer* case. A value from a decimal literal is
-    /// [`Self::Float`] instead, because Go tells them apart: `{{ kindOf 3 }}` is
-    /// `int` and `{{ kindOf 3.0 }}` is `float64`, and `{{ 3.0 }}` renders `3.0`
-    /// where `{{ 3 }}` renders `3`. A single `f64` cannot carry that, and a
-    /// template that used `kindOf` to choose a numeric type would be wrong.
-    Number(f64),
-    /// A value that came from a decimal literal or a floating-point helper.
-    ///
-    /// The payload is the same `f64`; what differs is the spelling, which is
-    /// what `kindOf` reports and what `render` must reproduce.
+    /// An exact signed integer.
+    Int(i64),
+    /// An exact unsigned integer.
+    Uint(u64),
+    /// A binary floating-point value. NaN is unequal to every value, including itself.
     Float(f64),
     /// An explicit JSON or YAML null.
     ///
@@ -151,35 +120,61 @@ pub enum Value {
     },
 }
 
+// This ceiling protects bounded recursion before helpers clone or compare.
+pub(crate) const MAX_VALUE_DEPTH: usize = 128;
+
+enum RenderFrame<'a> {
+    List(std::slice::Iter<'a, Value>),
+    Map(std::collections::btree_map::Iter<'a, String, Value>),
+}
+
 impl Value {
-    /// Reports whether this value is empty for the safe `default` contract.
+    /// Returns an exact signed integer for numeric values in the `i64` range.
     ///
-    /// A number is empty at zero and null is always empty, matching Go's
-    /// `empty` for the values a values file can carry.
+    /// Fractional, non-finite and non-numeric values return `None`.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            Self::Uint(value) => i64::try_from(*value).ok(),
+            Self::Float(value) if value.fract() == 0.0 => truncated_i64(*value),
+            _ => None,
+        }
+    }
+
+    /// Returns an exact unsigned integer for numeric values in the `u64` range.
+    ///
+    /// Fractional, negative, non-finite and non-numeric values return `None`.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(value) => u64::try_from(*value).ok(),
+            Self::Uint(value) => Some(*value),
+            Self::Float(value) if value.fract() == 0.0 => truncated_u64(*value),
+            _ => None,
+        }
+    }
+
+    /// Reports whether this value is falsy under template truth rules.
+    ///
+    /// Null, false, numeric zeros (including negative zero), and empty strings,
+    /// lists, and maps are falsy. Objects, methods and NaN are truthy.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match self {
             Self::String(value) => value.is_empty(),
             Self::Bool(value) => !*value,
-            Self::Number(value) | Self::Float(value) => *value == 0.0,
+            Self::Int(value) => *value == 0,
+            Self::Uint(value) => *value == 0,
+            Self::Float(value) => *value == 0.0,
             Self::Null => true,
             Self::List(values) => values.is_empty(),
             Self::Map(values) => values.is_empty(),
-            // An object is never empty: it is a value with a display string, and
-            // an object whose display is empty is still a value.
-            Self::Object { display, .. } => display.is_empty(),
-            // A method is never empty: it is something to call, and a template
-            // that tests it is asking whether it exists.
-            Self::Method { .. } => false,
+            Self::Object { .. } | Self::Method { .. } => false,
         }
     }
 
-    /// Returns this value as a string slice, or the empty string for anything else.
-    ///
-    /// Go's sprig string helpers call `fmt.Sprint` on their argument, which
-    /// renders a number and a boolean but refuses a map. A non-string argument
-    /// is therefore a caller error rather than a silent coercion to `""`, and the
-    /// helpers that accept one check with [`Value::as_str`] first.
+    /// Borrows a string value, or returns `None` for other kinds.
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -188,89 +183,110 @@ impl Value {
         }
     }
 
-    /// Returns the rendered form of this value.
+    /// Renders this value into a string.
+    ///
+    /// At most 128 levels of lists and maps are expanded; deeper collections
+    /// are printed as `[...]` or `map[...]`. This convenience method has no
+    /// output byte cap. Helper calls enforce [`Limits`] separately.
     #[must_use]
     pub fn render(&self) -> String {
-        match self {
-            Self::String(value) => value.clone(),
-            Self::Bool(value) => value.to_string(),
-            Self::Number(value) => go_number(*value),
-            // A float keeps its decimal spelling even when the value is whole,
-            // which is the whole reason this variant exists: `3.0` is what Go
-            // writes for a float64 of three, and `3` is what it writes for an
-            // int of three.
-            Self::Float(value) => go_float(*value),
-            Self::Null => "<no value>".to_owned(),
-            Self::List(values) => format!(
-                "[{}]",
-                values
-                    .iter()
-                    .map(Value::render)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            Self::Method { helper, .. } => helper.clone(),
-            // The display, not the members: that is the whole reason this is a
-            // separate variant from a map.
-            Self::Object { display, .. } => display.clone(),
-            Self::Map(values) => format!(
-                "map[{}]",
-                values
-                    .iter()
-                    .map(|(key, value)| format!("{key}:{}", value.render()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
+        let mut out = String::new();
+        let _ = self.write_rendered(&mut out);
+        out
+    }
+
+    pub(crate) fn write_rendered(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        let mut frames = Vec::new();
+        let mut current = self;
+        loop {
+            match current {
+                Self::String(value) | Self::Object { display: value, .. } => {
+                    out.write_str(value)?;
+                }
+                Self::Method { helper, .. } => out.write_str(helper)?,
+                Self::Bool(value) => write!(out, "{value}")?,
+                Self::Int(value) => write!(out, "{value}")?,
+                Self::Uint(value) => write!(out, "{value}")?,
+                Self::Float(value) => write_float(out, *value)?,
+                Self::Null => out.write_str("<no value>")?,
+                Self::List(_) if frames.len() >= MAX_VALUE_DEPTH => out.write_str("[...]")?,
+                Self::Map(_) if frames.len() >= MAX_VALUE_DEPTH => out.write_str("map[...]")?,
+                Self::List(values) => {
+                    out.write_char('[')?;
+                    let mut items = values.iter();
+                    if let Some(first) = items.next() {
+                        frames.push(RenderFrame::List(items));
+                        current = first;
+                        continue;
+                    }
+                    out.write_char(']')?;
+                }
+                Self::Map(values) => {
+                    out.write_str("map[")?;
+                    let mut items = values.iter();
+                    if let Some((key, first)) = items.next() {
+                        write!(out, "{key}:")?;
+                        frames.push(RenderFrame::Map(items));
+                        current = first;
+                        continue;
+                    }
+                    out.write_char(']')?;
+                }
+            }
+            current = loop {
+                match frames.last_mut() {
+                    Some(RenderFrame::List(items)) => {
+                        if let Some(value) = items.next() {
+                            out.write_char(' ')?;
+                            break value;
+                        }
+                    }
+                    Some(RenderFrame::Map(items)) => {
+                        if let Some((key, value)) = items.next() {
+                            write!(out, " {key}:")?;
+                            break value;
+                        }
+                    }
+                    None => return Ok(()),
+                }
+                out.write_char(']')?;
+                frames.pop();
+            };
         }
     }
 
-    /// Returns this value as a number, converting the types Go converts.
+    /// Coerces this value to a float, possibly rounding integers above 2^53.
     ///
-    /// Go's `toInt64` accepts a string it can parse and a bool as 1 or 0, and
-    /// renders a non-convertible value as zero. A number is returned unchanged.
+    /// Booleans become `0.0` or `1.0`; strings are parsed after trimming.
+    /// Unconvertible values return `0.0`. Use the checked integer accessors
+    /// for exact integer work.
     #[must_use]
-    pub fn as_number(&self) -> f64 {
+    pub fn as_f64(&self) -> f64 {
         match self {
-            Self::Number(value) | Self::Float(value) => *value,
-            Self::Bool(value) => {
-                if *value {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            Self::String(value) => value
-                .trim()
-                .parse::<f64>()
-                // A large integer loses its low bits here, which is what Go's
-                // `float64` conversion does too: the alternative is to fail on a
-                // value a template is entitled to read.
-                .or_else(|_| {
-                    value.trim().parse::<i64>().map(|number| {
-                        #[allow(clippy::cast_precision_loss)]
-                        let number = number as f64;
-                        number
-                    })
-                })
-                .unwrap_or(0.0),
+            Self::Float(value) => *value,
+            #[allow(clippy::cast_precision_loss)]
+            Self::Int(value) => *value as f64,
+            #[allow(clippy::cast_precision_loss)]
+            Self::Uint(value) => *value as f64,
+            Self::Bool(value) => f64::from(u8::from(*value)),
+            Self::String(value) => value.trim().parse().unwrap_or(0.0),
             _ => 0.0,
         }
     }
 
-    /// Returns this value as a boolean, following Go's truth rules.
+    /// Reports template truthiness. Nonempty strings and NaN are truthy.
+    #[must_use]
+    pub fn is_truthy(&self) -> bool {
+        !self.is_empty()
+    }
+
+    /// Coerces this value to a boolean. A string coerces to true only if it is
+    /// `"true"`; for template conditions use [`Self::is_truthy`] instead.
     #[must_use]
     pub fn as_bool(&self) -> bool {
         match self {
-            Self::Bool(value) => *value,
             Self::String(value) => value == "true",
-            Self::Number(value) | Self::Float(value) => *value != 0.0,
-            Self::Null => false,
-            Self::List(values) => !values.is_empty(),
-            Self::Map(values) => !values.is_empty(),
-            // An object and a method are both truthy: each is something to reach
-            // into or call, so a template testing whether one is present must not
-            // be told it is empty.
-            Self::Object { .. } | Self::Method { .. } => true,
+            _ => self.is_truthy(),
         }
     }
 
@@ -292,103 +308,73 @@ impl Value {
     }
 }
 
-/// Renders a number the way Go's `text/template` renders a `float64`.
-///
-/// Go prints the shortest representation that round-trips and switches to
-/// scientific notation when the decimal exponent is below `-4` or at least `6`.
-/// Rust's default formatting never switches, so `1000000` would render as
-/// `1000000` where Go writes `1e+06`, and `1e21` as twenty-one digits where Go
-/// writes `1e+21`. A template over a values file should not depend on which
-/// formatting the implementation happened to choose, so Go's rule is reproduced
-/// exactly.
-///
-/// The shortest round-tripping digits and the exponent are read back out of
-/// Rust's own `{:e}` formatting, which is the same shortest representation, and
-/// then laid out by Go's rule.
-/// Renders a float the way Go writes a `float64`, with its decimal spelling.
-#[must_use]
-pub(crate) fn render_float(value: f64) -> String {
-    go_float(value)
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn truncated_i64(value: f64) -> Option<i64> {
+    (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+        .contains(&value)
+        .then_some(value as i64)
 }
 
-fn go_float(value: f64) -> String {
-    let rendered = go_number(value);
-    // Go's `%v` for a `float64` keeps a fractional part, so a whole float still
-    // reads as a float. The scientific form already carries a point, and a
-    // negative zero keeps its sign, so neither needs a point added.
-    if rendered.contains('.') || rendered.contains('e') || rendered.contains("Inf") {
-        return rendered;
-    }
-    format!("{rendered}.0")
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn truncated_u64(value: f64) -> Option<u64> {
+    (0.0..18_446_744_073_709_551_616.0)
+        .contains(&value)
+        .then_some(value as u64)
 }
 
-fn go_number(value: f64) -> String {
+/// Writes the shortest round-trip float with a signed two-digit exponent in
+/// scientific notation and a fractional marker for whole decimal floats.
+#[allow(clippy::items_after_statements)]
+fn write_float(out: &mut impl fmt::Write, value: f64) -> fmt::Result {
     if value.is_nan() {
-        return "NaN".to_owned();
+        return out.write_str("NaN");
     }
     if value.is_infinite() {
-        return if value.is_sign_positive() {
-            "+Inf".to_owned()
+        return out.write_str(if value.is_sign_positive() {
+            "+Inf"
         } else {
-            "-Inf".to_owned()
-        };
+            "-Inf"
+        });
     }
-
-    // `{:e}` yields the shortest round-tripping mantissa and a decimal exponent,
-    // e.g. `1.234567e6`. Zero is the one value it renders as `0e0`.
-    let scientific = format!("{value:e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("Rust's exponential formatting always has an exponent");
-    let exponent: i32 = exponent
-        .parse()
-        .expect("Rust's exponential formatting writes a decimal exponent");
-    let negative = mantissa.starts_with('-');
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let digits = digits.trim_end_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
-
-    if value == 0.0 {
-        return if negative {
-            "-0".to_owned()
-        } else {
-            "0".to_owned()
-        };
-    }
-
-    // Go's rule: scientific when the exponent is below -4 or at least 6.
-    if !(-4..6).contains(&exponent) {
-        let sign = if negative { "-" } else { "" };
-        let mut out = String::from(sign);
-        out.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
+    if value == 0.0 || (0.0001..1_000_000.0).contains(&value.abs()) {
+        write!(out, "{value}")?;
+        if value.fract() == 0.0 {
+            out.write_str(".0")?;
         }
-        // Go's exponent always carries a sign and at least two digits.
-        out.push('e');
-        out.push(if exponent < 0 { '-' } else { '+' });
-        // Go writes at least two exponent digits, so `1e+06` is not `1e+6`.
-        let _ = write!(out, "{:02}", exponent.unsigned_abs());
-        return out;
+        return Ok(());
     }
-
-    // Decimal layout. `exponent` is the power of ten of the leading digit, so a
-    // negative exponent puts the point before the digits and needs that many
-    let sign = if negative { "-" } else { "" };
-    if exponent < 0 {
-        // Both conversions are exact: the branch is reached only for a negative
-        // exponent, and the point index is only read for a non-negative one.
-        #[allow(clippy::cast_sign_loss)]
-        let zeros = exponent.unsigned_abs() as usize;
-        return format!("{sign}0.{}{}", "0".repeat(zeros - 1), digits);
+    // A shortest f64 mantissa has at most 17 digits and a three-digit
+    // exponent. Stage just that scalar on the stack to normalize its exponent.
+    struct Scientific {
+        bytes: [u8; 32],
+        len: usize,
     }
-    #[allow(clippy::cast_sign_loss)]
-    let point = exponent as usize + 1;
-    if point >= digits.len() {
-        return format!("{sign}{digits}{}", "0".repeat(point - digits.len()));
+    impl fmt::Write for Scientific {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let end = self.len + text.len();
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
+        }
     }
-    format!("{sign}{}.{}", &digits[..point], &digits[point..])
+    let mut scientific = Scientific {
+        bytes: [0; 32],
+        len: 0,
+    };
+    write!(scientific, "{value:e}")?;
+    let text = std::str::from_utf8(&scientific.bytes[..scientific.len]).map_err(|_| fmt::Error)?;
+    let (mantissa, exponent) = text.split_once('e').ok_or(fmt::Error)?;
+    let (sign, digits) = exponent
+        .strip_prefix('-')
+        .map_or(('+', exponent), |digits| ('-', digits));
+    write!(
+        out,
+        "{mantissa}e{sign}{}{digits}",
+        if digits.len() == 1 { "0" } else { "" }
+    )
 }
 
 /// Why a template helper refused to run.
@@ -396,8 +382,18 @@ fn go_number(value: f64) -> String {
 /// Each variant is something the caller can act on. A helper that receives an
 /// empty value where an empty-aware answer exists is not an error, because every
 /// empty-aware helper has a defined answer for that.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
+    /// The helper needs a caller-supplied clock.
+    MissingClock,
+    /// A configured resource ceiling was exceeded.
+    ResourceLimit {
+        /// The resource category.
+        resource: &'static str,
+        /// The configured ceiling.
+        limit: usize,
+    },
     /// The template named a helper that does not exist, with the name. A near
     /// match is the usual cause, so the message says what was expected.
     UnknownHelper(String),
@@ -428,9 +424,33 @@ pub enum Error {
     },
 }
 
+impl fmt::Debug for Error {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingClock => output.write_str("MissingClock"),
+            Self::ResourceLimit { resource, limit } => output
+                .debug_struct("ResourceLimit")
+                .field("resource", resource)
+                .field("limit", limit)
+                .finish(),
+            Self::UnknownHelper(_) => output.write_str("UnknownHelper"),
+            Self::WrongArgumentCount { actual, .. } => output
+                .debug_struct("WrongArgumentCount")
+                .field("actual", actual)
+                .finish_non_exhaustive(),
+            Self::InvalidArgument { .. } => output.write_str("InvalidArgument"),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingClock => write!(output, "helper requires a caller-supplied clock"),
+            Self::ResourceLimit { resource, limit } => write!(
+                output,
+                "helper resource limit exceeded: {resource} (limit {limit})"
+            ),
             Self::UnknownHelper(helper) => {
                 write!(output, "unsupported safe Sprig helper: {helper}")
             }
@@ -498,25 +518,44 @@ pub(crate) fn invalid(helper: &str, message: impl Into<String>) -> Error {
     }
 }
 
-/// Evaluates a documented safe helper without an environment.
+pub(crate) fn limit(resource: &'static str, limit: usize) -> Error {
+    Error::ResourceLimit { resource, limit }
+}
+
+/// Evaluates a registered helper with default limits and no clock or environment.
 ///
 /// # Errors
 ///
-/// Returns an error for unsupported helpers or an incorrect argument count.
+/// Returns the same errors as [`call_with`].
 pub fn call(name: &str, arguments: &[Value]) -> Result<Value, Error> {
-    call_with(name, arguments, &Context::default())
+    call_with(name, arguments, &Context::new())
 }
 
 /// Evaluates a documented safe helper with access to the call site.
 ///
 /// # Errors
 ///
-/// Returns an error for unsupported helpers, an incorrect argument count, or an
-/// argument the helper cannot use.
+/// Returns an error for unsupported helpers, rejected arguments, unavailable
+/// capabilities, or exceeded limits.
 pub fn call_with(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
+    if !is_helper(name) {
+        return Err(Error::UnknownHelper(name.to_owned()));
+    }
+    let limits = context.limits();
+    let structural_work = matches!(
+        name,
+        "deepCopy"
+            | "mustDeepCopy"
+            | "deepEqual"
+            | "merge"
+            | "mergeOverwrite"
+            | "mustMerge"
+            | "mustMergeOverwrite"
+    );
+    check_value_budget(arguments, limits, 0, structural_work)?;
     // The order is the order in which the reference registers them, so a name
     // that two modules claim would resolve the same way there. No name is
-    // currently claimed twice, and `claims` below is what keeps that true.
+    // currently claimed twice.
     for module in [
         defaults::DISPATCH,
         strings::DISPATCH,
@@ -535,10 +574,100 @@ pub fn call_with(name: &str, arguments: &[Value], context: &Context<'_>) -> Resu
         musthelpers::DISPATCH,
     ] {
         if let Some(result) = module(name, arguments, context) {
-            return result;
+            let value = result?;
+            check_value_budget(std::slice::from_ref(&value), limits, 0, false)?;
+            return Ok(value);
         }
     }
     Err(Error::UnknownHelper(name.to_owned()))
+}
+
+/// Bounds traversal before helpers recursively clone or compare values.
+fn check_value_budget(
+    arguments: &[Value],
+    limits: &Limits,
+    extra_items: usize,
+    structural_work: bool,
+) -> Result<(), Error> {
+    let mut budget = ValueBudget {
+        items: limits.max_items,
+        bytes: limits.max_bytes,
+        depth: limits.max_depth.min(MAX_VALUE_DEPTH),
+        remaining_items: limits
+            .max_items
+            .checked_sub(extra_items)
+            .ok_or_else(|| limit("value nodes", limits.max_items))?,
+        remaining_bytes: limits.max_bytes,
+        work_limit: limits.max_work,
+        remaining_work: structural_work.then_some(limits.max_work),
+    };
+    for value in arguments {
+        budget.visit(value, 0)?;
+    }
+    Ok(())
+}
+
+struct ValueBudget {
+    items: usize,
+    bytes: usize,
+    depth: usize,
+    remaining_items: usize,
+    remaining_bytes: usize,
+    work_limit: usize,
+    remaining_work: Option<usize>,
+}
+
+impl ValueBudget {
+    fn charge_work(&mut self, amount: usize) -> Result<(), Error> {
+        if let Some(remaining) = &mut self.remaining_work {
+            *remaining = remaining
+                .checked_sub(amount)
+                .ok_or_else(|| limit("value work", self.work_limit))?;
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), Error> {
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| limit("value bytes", self.bytes))?;
+        self.charge_work(bytes)
+    }
+
+    fn visit(&mut self, value: &Value, depth: usize) -> Result<(), Error> {
+        if depth > self.depth {
+            return Err(limit("value depth", self.depth));
+        }
+        self.remaining_items = self
+            .remaining_items
+            .checked_sub(1)
+            .ok_or_else(|| limit("value nodes", self.items))?;
+        self.charge_work(1)?;
+        match value {
+            Value::String(text) => self.charge_bytes(text.len())?,
+            Value::List(items) => {
+                for item in items {
+                    self.visit(item, depth + 1)?;
+                }
+            }
+            Value::Map(items) | Value::Object { members: items, .. } => {
+                if let Value::Object { display, .. } = value {
+                    self.charge_bytes(display.len())?;
+                }
+                for (key, item) in items {
+                    self.charge_bytes(key.len())?;
+                    self.visit(item, depth + 1)?;
+                }
+            }
+            Value::Method { helper, receiver } => {
+                self.charge_bytes(helper.len())?;
+                self.visit(receiver, depth + 1)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// Returns whether a helper receives its arguments already rendered as strings.
@@ -584,242 +713,119 @@ pub fn takes_rendered_strings(name: &str) -> bool {
 /// because the method has nothing to answer it.
 #[must_use]
 pub fn helper_names() -> Vec<&'static str> {
-    let mut names = claims().to_vec();
-    names.sort_unstable();
-    names.dedup();
-    names
+    registered_names().to_vec()
 }
 
-/// The complete list of registered helper names.
-///
-/// The list is long because the reference's is, and it is kept as one table
-/// rather than derived from the modules so that a reader can check a name
-/// against the reference's registry in one place.
-#[allow(clippy::too_many_lines)]
-const fn claims() -> &'static [&'static str] {
-    &[
-        // Defaults and flow control.
-        "default",
-        "empty",
-        "coalesce",
-        "all",
-        "any",
-        "fail",
-        "ternary",
-        "compact",
-        // Strings.
-        "trim",
-        "trimAll",
-        "trimPrefix",
-        "trimSuffix",
-        "upper",
-        "lower",
-        "title",
-        "untitle",
-        "repeat",
-        "substr",
-        "trunc",
-        "contains",
-        "hasPrefix",
-        "hasSuffix",
-        "replace",
-        "split",
-        "splitList",
-        "splitn",
-        "quote",
-        "squote",
-        "cat",
-        "indent",
-        "nindent",
-        "swapcase",
-        "initials",
-        "camelcase",
-        "kebabcase",
-        "snakecase",
-        "nospace",
-        "abbrev",
-        "abbrevboth",
-        "wrap",
-        "wrapWith",
-        "toString",
-        "plural",
-        "sha1sum",
-        "sha512sum",
-        "sha256sum",
-        "adler32sum",
-        // Lists.
-        "list",
-        "tuple",
-        "first",
-        "rest",
-        "last",
-        "initial",
-        "append",
-        "prepend",
-        "concat",
-        "reverse",
-        "uniq",
-        "without",
-        "has",
-        "slice",
-        "chunk",
-        "join",
-        "sortAlpha",
-        "seq",
-        "until",
-        "untilStep",
-        "compact",
-        // Dictionaries.
-        "dict",
-        "get",
-        "set",
-        "unset",
-        "hasKey",
-        "pluck",
-        "keys",
-        "values",
-        "pick",
-        "omit",
-        "dig",
-        "merge",
-        "mergeOverwrite",
-        "deepCopy",
-        "deepEqual",
-        "values",
-        // Types.
-        "typeOf",
-        "typeIs",
-        "typeIsLike",
-        "kindOf",
-        "kindIs",
-        "deepEqual",
-        // Math.
-        "add",
-        "add1",
-        "sub",
-        "mul",
-        "div",
-        "mod",
-        "max",
-        "min",
-        "floor",
-        "ceil",
-        "round",
-        "biggest",
-        "maxf",
-        "minf",
-        "addf",
-        "add1f",
-        "subf",
-        "mulf",
-        "divf",
-        "int",
-        "int64",
-        "float64",
-        "atoi",
-        "toDecimal",
-        // Encoding.
-        "b64enc",
-        "b64dec",
-        "b32enc",
-        "b32dec",
-        "toJson",
-        "toPrettyJson",
-        "toRawJson",
-        "fromJson",
-        "toStrings",
-        // Regular expressions.
-        "regexMatch",
-        "mustRegexMatch",
-        "regexFind",
-        "regexFindAll",
-        "regexReplaceAll",
-        "regexReplaceAllLiteral",
-        "regexSplit",
-        "regexQuoteMeta",
-        "mustRegexFind",
-        "mustRegexFindAll",
-        "mustRegexReplaceAll",
-        "mustRegexReplaceAllLiteral",
-        "mustRegexSplit",
-        // Paths.
-        "base",
-        "dir",
-        "clean",
-        "ext",
-        "isAbs",
-        "osBase",
-        "osDir",
-        "osClean",
-        "osExt",
-        "osIsAbs",
-        // URLs.
-        "urlParse",
-        "urlJoin",
-        // Environment.
-        "env",
-        "expandenv",
-        // Dates. `now` and `ago` read the clock, which is the one thing a
-        // helper here does that a pure function could not; they are implemented
-        // and recorded as non-reproducible rather than refused, because
-        // refusing the name would break a template written against the
-        // reference for no gain.
-        "now",
-        "ago",
-        "date",
-        "dateInZone",
-        "date_in_zone",
-        "dateModify",
-        "date_modify",
-        "mustDateModify",
-        "must_date_modify",
-        "htmlDate",
-        "htmlDateInZone",
-        "toDate",
-        "mustToDate",
-        "duration",
-        "durationRound",
-        "unixEpoch",
-        "toDate",
-        "mustAppend",
-        "mustChunk",
-        "mustCompact",
-        "mustDeepCopy",
-        "mustFirst",
-        "mustFromJson",
-        "mustHas",
-        "mustInitial",
-        "mustLast",
-        "mustMerge",
-        "mustMergeOverwrite",
-        "mustPrepend",
-        "mustPush",
-        "mustRest",
-        "mustReverse",
-        "mustSlice",
-        "mustToJson",
-        "mustToPrettyJson",
-        "mustToRawJson",
-        "mustUniq",
-        "mustWithout",
-        "mustRegexFind",
-        "mustRegexFindAll",
-        "mustRegexMatch",
-        "mustRegexReplaceAll",
-        "mustRegexReplaceAllLiteral",
-        "mustRegexSplit",
-        // The plain helpers the must* family stands for.
-        "push",
-        "biggest",
-        "sha512sum",
-        "trimall",
-        // Semantic versions.
-        "semver",
-        // Reached through `Value::Method` rather than written by name in a
-        // template: `{{ (semver "1.3.3").Compare }}` carries this name and an
-        // engine dispatches it through its function map. It is listed because a
-        // caller registering helpers by name needs it to make that form work.
-        "semver.Compare",
-        "semverCompare",
-    ]
+/// Reports whether a name is registered, without allocating or sorting.
+#[must_use]
+pub fn is_helper(name: &str) -> bool {
+    registered_names().binary_search(&name).is_ok()
+}
+
+fn registered_names() -> &'static [&'static str] {
+    &HELPER_NAMES.0[..HELPER_NAMES.1]
+}
+
+const HELPER_COUNT: usize = {
+    let mut index = 0;
+    let mut count = 0;
+    while index < FunctionGroup::ALL.len() {
+        count += group_names(FunctionGroup::ALL[index]).len();
+        index += 1;
+    }
+    count
+};
+
+// Group slices are the source of truth. Flatten and sort at compile time so
+// a call never allocates or initializes a lookup table.
+static HELPER_NAMES: ([&str; HELPER_COUNT], usize) = {
+    let mut names = [""; HELPER_COUNT];
+    let mut count = 0;
+    let mut group = 0;
+    while group < FunctionGroup::ALL.len() {
+        let entries = group_names(FunctionGroup::ALL[group]);
+        let mut entry = 0;
+        while entry < entries.len() {
+            let name = entries[entry];
+            entry += 1;
+            let mut index = count;
+            while index > 0 && lexically_before(name.as_bytes(), names[index - 1].as_bytes()) {
+                index -= 1;
+            }
+            if index > 0 && !lexically_before(names[index - 1].as_bytes(), name.as_bytes()) {
+                continue;
+            }
+            let mut shift = count;
+            while shift > index {
+                names[shift] = names[shift - 1];
+                shift -= 1;
+            }
+            names[index] = name;
+            count += 1;
+        }
+        group += 1;
+    }
+    (names, count)
+};
+
+const fn lexically_before(left: &[u8], right: &[u8]) -> bool {
+    let mut index = 0;
+    while index < left.len() && index < right.len() {
+        if left[index] != right[index] {
+            return left[index] < right[index];
+        }
+        index += 1;
+    }
+    left.len() < right.len()
+}
+
+#[cfg(test)]
+mod public_contract_tests {
+    use super::{Context, Error, Limits, Value, call, call_with, is_helper};
+
+    #[test]
+    fn exact_integers_and_checked_arithmetic() {
+        let n = Value::Int(9_007_199_254_740_993);
+        assert_eq!(n.render(), "9007199254740993");
+        assert_eq!(n.as_i64(), Some(9_007_199_254_740_993));
+        assert_eq!(Value::Uint(u64::MAX).render(), u64::MAX.to_string());
+        assert_eq!(
+            call("add", &[n, Value::Int(1)]).unwrap(),
+            Value::Int(9_007_199_254_740_994)
+        );
+        assert!(call("add", &[Value::Int(i64::MAX), Value::Int(1)]).is_err());
+    }
+
+    #[test]
+    fn context_limits_repeat_and_redacts_environment() {
+        let limits = Limits {
+            max_bytes: 3,
+            ..Limits::default()
+        };
+        let environment = [("SECRET".to_owned(), "private-value".to_owned())].into();
+        let context = Context::with_environment(&environment)
+            .with_limits(limits)
+            .with_utc_timestamp(1, 2);
+        assert_eq!(context.unix_timestamp(), Some((1, 2)));
+        assert!(!format!("{context:?}").contains("private-value"));
+        assert!(matches!(
+            call_with(
+                "repeat",
+                &[Value::Int(4), Value::String("a".into())],
+                &context
+            ),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(
+            call_with(
+                "repeat",
+                &[Value::Int(i64::MAX), Value::String(String::new())],
+                &context
+            )
+            .unwrap(),
+            Value::String(String::new())
+        );
+        assert!(is_helper("len"));
+        assert!(is_helper("required"));
+    }
 }

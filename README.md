@@ -1,26 +1,22 @@
 # rs-gotmpl
 
-Two crates that do not depend on each other:
-
-- `neotales-gotmpl` renders a pure, safe subset of Go `text/template`, and has no helper
-  library of its own. The functions a template calls are registered by the caller.
-- `neotales-sprig` supplies the deterministic Sprig helpers, and knows nothing about a
-  template engine.
-
-That is the direction Go keeps: `text/template` does not depend on Sprig, and Sprig does not
-depend on `text/template`. A program that wants both loads the helpers into the engine with
-`register_group`, and the [`neotales-sprig` README](sprig/README.md) has the sample that
-does it.
-
-By [x0craft](https://github.com/x0craft).
+Go `text/template` rendering and Sprig helpers for Rust applications.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-gotmpl)
 
-| Crate | Directory | README |
-| --- | --- | --- |
-| `neotales-gotmpl` | `gotmpl/` | [gotmpl/README.md](gotmpl/README.md) |
-| `neotales-sprig` | `sprig/` | [sprig/README.md](sprig/README.md) |
+[![CI](https://github.com/neotales/rs-gotmpl/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-gotmpl/actions/workflows/ci.yml)
 
-`adapter/` is not published: it holds the value conversion between the two, which neither
-library can own without depending on the other. The tests of both crates and the sprig
-README sample compile against it.
+## Choose a crate 🔧
+
+| Crate | README | Registry | API |
+| --- | --- | --- | --- |
+| `neotales-gotmpl` | [Engine](https://github.com/neotales/rs-gotmpl/blob/dev/gotmpl/README.md) | [crates.io](https://crates.io/crates/neotales-gotmpl) | [docs.rs](https://docs.rs/neotales-gotmpl) |
+| `neotales-sprig` | [Helpers](https://github.com/neotales/rs-gotmpl/blob/dev/sprig/README.md) | [crates.io](https://crates.io/crates/neotales-sprig) | [docs.rs](https://docs.rs/neotales-sprig) |
+| `neotales-gotmpl-sprig` | [Bridge](https://github.com/neotales/rs-gotmpl/blob/dev/gotmpl-sprig/README.md) | [crates.io](https://crates.io/crates/neotales-gotmpl-sprig) | [docs.rs](https://docs.rs/neotales-gotmpl-sprig) |
+
+The engine and helper library have no normal dependencies. Use both through the bridge
+to convert values and register selected Sprig helpers. All three crates release together.
+
+## Licence
+
+[MIT](https://github.com/neotales/rs-gotmpl/blob/dev/LICENSE.md) · [x0craft](https://github.com/x0craft)

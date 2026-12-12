@@ -14,11 +14,9 @@
 //! The one behavior that cannot be ported is a floating-point result's trailing
 //! zeros. The reference computes with C# `decimal`, which carries a scale, and
 //! renders `mulf 1.5 2` as `3.0` and reports `addf 1.0 2.0` as a `float64`.
-//! `Value::Number` is an `f64` and renders through Go's `text/template` rules,
-//! where a whole number has no fractional part, so the same results render as
-//! `3` here. `the_reference_decimal_scale_is_not_representable` in the tests
-//! below records exactly which fixture cases that costs and why returning a
-//! string instead would be worse.
+//! Binary floats cannot retain an arbitrary decimal scale. Integer helpers
+//! preserve their bits: an unsigned operand selects the unsigned domain for
+//! integer arithmetic, and negative operands are then refused.
 
 use crate::support::{any_text, float};
 use crate::{Context, Error, Value, arity, invalid};
@@ -71,13 +69,9 @@ pub(super) fn takes_rendered_strings(_name: &str) -> bool {
     false
 }
 
-/// The numeric value of an integer result.
-///
-/// An `i64` is not exactly representable as an `f64` above 2^53, but every other
-/// integer is, and Go's `int64` is rendered the same way once it is a `float64`.
-#[allow(clippy::cast_precision_loss)]
+/// The numeric value of a signed result.
 fn number(value: i64) -> Value {
-    Value::Number(value as f64)
+    Value::Int(value)
 }
 
 /// Coerces an argument to a whole number, the reference's `NLong`.
@@ -89,29 +83,46 @@ fn number(value: i64) -> Value {
 /// instead, which is the policy `Error::InvalidArgument` documents.
 fn whole(helper: &str, value: &Value) -> Result<i64, Error> {
     match value {
+        Value::Int(number) => Ok(*number),
+        Value::Uint(number) => {
+            i64::try_from(*number).map_err(|_| invalid(helper, "integer out of range"))
+        }
         Value::Bool(flag) => Ok(i64::from(*flag)),
-        // A float beyond `i64`'s range saturates rather than wrapping, because
-        // Rust's cast saturates and Go's would have overflowed silently anyway.
-        #[allow(clippy::cast_possible_truncation)]
-        Value::Number(number) | Value::Float(number) => Ok(*number as i64),
+        Value::Float(number) => crate::truncated_i64(*number).ok_or_else(|| {
+            invalid(
+                helper,
+                "expects a finite number in the signed integer range",
+            )
+        }),
         Value::String(text) => {
             let trimmed = text.trim();
             if let Ok(value) = trimmed.parse::<i64>() {
                 return Ok(value);
             }
-            match trimmed.parse::<f64>() {
-                #[allow(clippy::cast_possible_truncation)]
-                Ok(value) if value.is_finite() => Ok(value as i64),
-                _ => Err(invalid(
-                    helper,
-                    format!("cannot read {trimmed:?} as an integer"),
-                )),
-            }
+            truncated_decimal(trimmed)
+                .ok_or_else(|| invalid(helper, "expects a number in the signed integer range"))
         }
-        other => Err(invalid(
-            helper,
-            format!("cannot read {} as an integer", other.render()),
-        )),
+        _ => Err(invalid(helper, "expects an integer")),
+    }
+}
+
+// Avoid rounding low bits when dropping the fractional part of a decimal
+// string whose integer part fits exactly.
+fn truncated_decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let (integer, fraction) = text.split_once('.')?;
+    let digits = integer.strip_prefix(['+', '-']).unwrap_or(integer);
+    if (digits.is_empty() && fraction.is_empty())
+        || !digits
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if digits.is_empty() {
+        "0".parse().ok()
+    } else {
+        integer.parse().ok()
     }
 }
 
@@ -140,104 +151,152 @@ fn scaled(helper: &str, value: f64, arguments: &[Value]) -> Result<Value, Error>
     Ok(Value::Float(value))
 }
 
+/// Integer arithmetic uses exact i128 intermediates, checked after each fold.
+/// With any Uint operand, non-negative results are Uint up to `u64::MAX`;
+/// negative results are Int down to `i64::MIN`. Otherwise results must fit i64.
+/// Division truncates toward zero and remainder has the dividend's sign.
+fn arithmetic_operand(helper: &str, value: &Value) -> Result<i128, Error> {
+    match value {
+        Value::Uint(value) => Ok(i128::from(*value)),
+        _ => whole(helper, value).map(i128::from),
+    }
+}
+
+fn arithmetic_result(helper: &str, value: i128, unsigned: bool) -> Result<Value, Error> {
+    if unsigned && value >= 0 {
+        return u64::try_from(value)
+            .map(Value::Uint)
+            .map_err(|_| invalid(helper, "integer overflow"));
+    }
+    i64::try_from(value)
+        .map(Value::Int)
+        .map_err(|_| invalid(helper, "integer overflow"))
+}
+
+fn has_unsigned(arguments: &[Value]) -> bool {
+    arguments
+        .iter()
+        .any(|value| matches!(value, Value::Uint(_)))
+}
+
 /// `Add`: the sum of any number of arguments, including none.
 fn sum(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 0, None)?;
-    let mut total = 0i64;
+    let unsigned = has_unsigned(arguments);
+    let mut total = 0i128;
     for argument in arguments {
-        total = total.wrapping_add(whole(helper, argument)?);
+        total = total
+            .checked_add(arithmetic_operand(helper, argument)?)
+            .ok_or_else(|| invalid(helper, "integer overflow"))?;
+        arithmetic_result(helper, total, unsigned)?;
     }
-    Ok(number(total))
+    arithmetic_result(helper, total, unsigned)
 }
 
 /// `Add1`: the first argument plus one.
 fn add_one(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 1, Some(1))?;
-    Ok(number(whole(helper, &arguments[0])?.wrapping_add(1)))
+    let result = arithmetic_operand(helper, &arguments[0])?
+        .checked_add(1)
+        .ok_or_else(|| invalid(helper, "integer overflow"))?;
+    arithmetic_result(helper, result, has_unsigned(arguments))
 }
 
 /// `Subtract`: the first argument less the second.
 fn subtract(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 2, Some(2))?;
-    let left = whole(helper, &arguments[0])?;
-    let right = whole(helper, &arguments[1])?;
-    Ok(number(left.wrapping_sub(right)))
+    let left = arithmetic_operand(helper, &arguments[0])?;
+    let right = arithmetic_operand(helper, &arguments[1])?;
+    let result = left
+        .checked_sub(right)
+        .ok_or_else(|| invalid(helper, "integer overflow"))?;
+    arithmetic_result(helper, result, has_unsigned(arguments))
 }
 
 /// `Multiply`: the product of one or more arguments.
 fn product(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 1, None)?;
-    let mut total = 1i64;
+    let unsigned = has_unsigned(arguments);
+    let mut total = 1i128;
     for argument in arguments {
-        total = total.wrapping_mul(whole(helper, argument)?);
+        total = total
+            .checked_mul(arithmetic_operand(helper, argument)?)
+            .ok_or_else(|| invalid(helper, "integer overflow"))?;
+        arithmetic_result(helper, total, unsigned)?;
     }
-    Ok(number(total))
+    arithmetic_result(helper, total, unsigned)
 }
 
 /// `Divide`: integer division, truncated toward zero.
 fn quotient(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 2, Some(2))?;
-    let left = whole(helper, &arguments[0])?;
-    let right = whole(helper, &arguments[1])?;
+    let left = arithmetic_operand(helper, &arguments[0])?;
+    let right = arithmetic_operand(helper, &arguments[1])?;
     // Go's integer division by zero panics and the reference's throws; neither
     // is an answer, so the caller's mistake is reported instead.
-    left.checked_div(right)
-        .map(number)
-        .ok_or_else(|| invalid(helper, "cannot divide by zero"))
+    if right == 0 {
+        return Err(invalid(helper, "cannot divide by zero"));
+    }
+    arithmetic_result(helper, left / right, has_unsigned(arguments))
 }
 
 /// `Modulo`: the remainder after integer division, with Go's truncated sign.
 fn remainder(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 2, Some(2))?;
-    let left = whole(helper, &arguments[0])?;
-    let right = whole(helper, &arguments[1])?;
-    left.checked_rem(right)
-        .map(number)
-        .ok_or_else(|| invalid(helper, "cannot divide by zero"))
+    let left = arithmetic_operand(helper, &arguments[0])?;
+    let right = arithmetic_operand(helper, &arguments[1])?;
+    if right == 0 {
+        return Err(invalid(helper, "cannot divide by zero"));
+    }
+    // Preserve checked signed remainder semantics for MIN % -1.
+    if !has_unsigned(arguments) && left == i128::from(i64::MIN) && right == -1 {
+        return Err(invalid(helper, "integer overflow"));
+    }
+    arithmetic_result(helper, left % right, has_unsigned(arguments))
 }
 
 /// `Max`: the largest of one or more arguments.
 fn largest(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 1, None)?;
-    let mut best = whole(helper, &arguments[0])?;
+    let mut best = arithmetic_operand(helper, &arguments[0])?;
     for argument in &arguments[1..] {
-        best = best.max(whole(helper, argument)?);
+        best = best.max(arithmetic_operand(helper, argument)?);
     }
-    Ok(number(best))
+    arithmetic_result(helper, best, has_unsigned(arguments))
 }
 
 /// `Min`: the smallest of one or more arguments.
 fn smallest(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     arity(helper, arguments.len(), 1, None)?;
-    let mut best = whole(helper, &arguments[0])?;
+    let mut best = arithmetic_operand(helper, &arguments[0])?;
     for argument in &arguments[1..] {
-        best = best.min(whole(helper, argument)?);
+        best = best.min(arithmetic_operand(helper, argument)?);
     }
-    Ok(number(best))
+    arithmetic_result(helper, best, has_unsigned(arguments))
 }
 
 /// `Floor`: the largest whole number not greater than the argument.
 fn floor(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
-    arity(helper, arguments.len(), 1, Some(1))?;
-    let value = float(helper, &arguments[0])?;
-    if !value.is_finite() {
-        return Err(invalid(helper, "expects a finite number"));
-    }
-    // A whole number outside `i64` saturates. The reference's cast to `long`
-    // is undefined there, so the bound is this crate's own.
-    #[allow(clippy::cast_possible_truncation)]
-    return Ok(number(value.floor() as i64));
+    whole_bound(helper, arguments, f64::floor)
 }
 
 /// `Ceiling`: the smallest whole number not less than the argument.
 fn ceiling(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
+    whole_bound(helper, arguments, f64::ceil)
+}
+
+fn whole_bound(helper: &str, arguments: &[Value], bound: fn(f64) -> f64) -> Result<Value, Error> {
     arity(helper, arguments.len(), 1, Some(1))?;
-    let value = float(helper, &arguments[0])?;
-    if !value.is_finite() {
-        return Err(invalid(helper, "expects a finite number"));
+    if matches!(arguments[0], Value::Int(_) | Value::Uint(_)) {
+        return Ok(arguments[0].clone());
     }
-    #[allow(clippy::cast_possible_truncation)]
-    Ok(number(value.ceil() as i64))
+    let value = bound(float(helper, &arguments[0])?);
+    crate::truncated_i64(value).map(number).ok_or_else(|| {
+        invalid(
+            helper,
+            "expects a finite number in the signed integer range",
+        )
+    })
 }
 
 /// `Round`: the value rounded to a number of decimal places.
@@ -263,8 +322,17 @@ fn round(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     } else {
         0.5
     };
+    if !value.is_finite() || !threshold.is_finite() {
+        return Err(invalid(helper, "expects finite numbers"));
+    }
+    if places >= 0 && matches!(arguments[0], Value::Int(_) | Value::Uint(_)) {
+        return Ok(arguments[0].clone());
+    }
     let power = 10f64.powi(places);
     let scaled = value * power;
+    if !scaled.is_finite() {
+        return Err(invalid(helper, "produces a number too large to represent"));
+    }
     let fraction = scaled - scaled.floor();
     let rounded = if fraction >= threshold {
         scaled.ceil()
@@ -367,8 +435,14 @@ fn pick_float(
 ) -> Result<Value, Error> {
     let mut best = &arguments[0];
     let mut best_value = float(helper, best)?;
+    if !best_value.is_finite() {
+        return Err(invalid(helper, "expects finite numbers"));
+    }
     for argument in &arguments[1..] {
         let value = float(helper, argument)?;
+        if !value.is_finite() {
+            return Err(invalid(helper, "expects finite numbers"));
+        }
         if better(value, best_value) {
             best = argument;
             best_value = value;
@@ -411,19 +485,15 @@ fn to_decimal(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
     let mut octal: i128 = 0;
     for digit in decimal.unsigned_abs().to_string().bytes() {
         if !digit.is_ascii_digit() || digit > b'7' {
-            return Err(invalid(helper, format!("{decimal} is not an octal number")));
+            return Err(invalid(helper, "expects an octal number"));
         }
         octal = octal * 8 + i128::from(digit - b'0');
     }
     if decimal < 0 {
         octal = -octal;
     }
-    let value = i64::try_from(octal).map_err(|_| {
-        invalid(
-            helper,
-            format!("{decimal} does not fit in a 64-bit octal number"),
-        )
-    })?;
+    let value = i64::try_from(octal)
+        .map_err(|_| invalid(helper, "octal number does not fit in 64 bits"))?;
     Ok(number(value))
 }
 
@@ -456,6 +526,89 @@ fn parse_signed_int(text: &str) -> Option<i64> {
 mod tests {
     use super::{DISPATCH, takes_rendered_strings};
     use crate::{Error, Value};
+
+    #[test]
+    fn unsigned_integer_arithmetic_preserves_exact_values() {
+        let cases = [
+            (
+                "add",
+                vec![Value::Uint(u64::MAX), Value::Int(0)],
+                Value::Uint(u64::MAX),
+            ),
+            (
+                "add1",
+                vec![Value::Uint(u64::MAX - 1)],
+                Value::Uint(u64::MAX),
+            ),
+            ("sub", vec![Value::Uint(0), Value::Int(1)], Value::Int(-1)),
+            (
+                "mul",
+                vec![Value::Uint(u64::MAX), Value::Int(1)],
+                Value::Uint(u64::MAX),
+            ),
+            (
+                "div",
+                vec![Value::Uint(u64::MAX), Value::Int(2)],
+                Value::Uint(u64::MAX / 2),
+            ),
+            ("mod", vec![Value::Int(-7), Value::Uint(3)], Value::Int(-1)),
+            (
+                "min",
+                vec![Value::Uint(u64::MAX), Value::Int(-1)],
+                Value::Int(-1),
+            ),
+            (
+                "max",
+                vec![Value::Uint(u64::MAX), Value::Int(i64::MAX)],
+                Value::Uint(u64::MAX),
+            ),
+            (
+                "min",
+                vec![Value::Uint(u64::MAX), Value::Int(1)],
+                Value::Uint(1),
+            ),
+        ];
+        for (helper, args, expected) in cases {
+            assert_eq!(crate::call(helper, &args).unwrap(), expected, "{helper}");
+        }
+        for (helper, args) in [
+            ("add", vec![Value::Int(i64::MAX), Value::Int(1)]),
+            ("sub", vec![Value::Int(i64::MIN), Value::Int(1)]),
+            ("mul", vec![Value::Uint(u64::MAX), Value::Uint(u64::MAX)]),
+            ("add1", vec![Value::Uint(u64::MAX)]),
+            ("sub", vec![Value::Uint(u64::MAX), Value::Int(-1)]),
+            ("div", vec![Value::Int(i64::MIN), Value::Int(-1)]),
+            ("mod", vec![Value::Int(i64::MIN), Value::Int(-1)]),
+        ] {
+            assert!(
+                crate::call(helper, &args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overflow"),
+                "{helper}"
+            );
+        }
+        for helper in ["div", "mod"] {
+            assert!(
+                crate::call(helper, &[Value::Uint(u64::MAX), Value::Int(0)])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("zero")
+            );
+        }
+    }
+
+    #[test]
+    fn round_rejects_nonfinite_inputs_and_scaled_overflow() {
+        for args in [
+            vec![Value::Float(f64::NAN), Value::Int(0)],
+            vec![Value::Float(f64::INFINITY), Value::Int(0)],
+            vec![Value::Float(1.0), Value::Int(0), Value::Float(f64::NAN)],
+            vec![Value::Float(f64::MAX), Value::Int(28)],
+        ] {
+            assert!(crate::call("round", &args).is_err());
+        }
+    }
 
     /// Calls a helper the way the engine does and renders the result.
     fn rendered(helper: &str, arguments: &[Value]) -> String {
@@ -504,30 +657,18 @@ mod tests {
     fn the_integer_helpers_fold_and_truncate() {
         // `{{ add 1 2 3 }}` and `{{ add 2 3 }}` from the fixture.
         assert_eq!(
-            rendered(
-                "add",
-                &[Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]
-            ),
+            rendered("add", &[Value::Int(1), Value::Int(2), Value::Int(3)]),
             "6"
         );
-        assert_eq!(
-            rendered("add", &[Value::Number(2.0), Value::Number(3.0)]),
-            "5"
-        );
+        assert_eq!(rendered("add", &[Value::Int(2), Value::Int(3)]), "5");
         // `{{ mul 2 3 4 }}`, `{{ sub 10 3 }}` from the fixture.
         assert_eq!(
-            rendered(
-                "mul",
-                &[Value::Number(2.0), Value::Number(3.0), Value::Number(4.0)]
-            ),
+            rendered("mul", &[Value::Int(2), Value::Int(3), Value::Int(4)]),
             "24"
         );
-        assert_eq!(
-            rendered("sub", &[Value::Number(10.0), Value::Number(3.0)]),
-            "7"
-        );
+        assert_eq!(rendered("sub", &[Value::Int(10), Value::Int(3)]), "7");
         // `Add1` and the fixture's `{{ add1 3 }}`.
-        assert_eq!(rendered("add1", &[Value::Number(3.0)]), "4");
+        assert_eq!(rendered("add1", &[Value::Int(3)]), "4");
     }
 
     #[test]
@@ -535,8 +676,8 @@ mod tests {
         // The fixture's `{{ $value := add 1 2 }}{{ kindOf $value }}` expects
         // `int`, which is what the types module reports for a number with no
         // fractional part. That requires a number, not a rendered string.
-        let value = crate::call("add", &[Value::Number(1.0), Value::Number(2.0)]).unwrap();
-        assert_eq!(value, Value::Number(3.0));
+        let value = crate::call("add", &[Value::Int(1), Value::Int(2)]).unwrap();
+        assert_eq!(value, Value::Int(3));
         assert_eq!(value.render(), "3");
     }
 
@@ -544,58 +685,31 @@ mod tests {
     fn division_and_modulo_are_integer_operations() {
         // `Divide` and `Modulo` use `NLong`, so `{{ div 9 2 }}` is 4 and
         // `{{ mod 9 2 }}` is 1. The float division is `divf`.
-        assert_eq!(
-            rendered("div", &[Value::Number(9.0), Value::Number(2.0)]),
-            "4"
-        );
-        assert_eq!(
-            rendered("mod", &[Value::Number(9.0), Value::Number(2.0)]),
-            "1"
-        );
+        assert_eq!(rendered("div", &[Value::Int(9), Value::Int(2)]), "4");
+        assert_eq!(rendered("mod", &[Value::Int(9), Value::Int(2)]), "1");
         // Truncation is toward zero on both sides, as `decimal.Truncate` is.
-        assert_eq!(
-            rendered("div", &[Value::Number(-9.0), Value::Number(2.0)]),
-            "-4"
-        );
-        assert_eq!(
-            rendered("mod", &[Value::Number(-9.0), Value::Number(2.0)]),
-            "-1"
-        );
-        assert_eq!(
-            rendered("div", &[Value::Number(7.0), Value::Number(2.0)]),
-            "3"
-        );
+        assert_eq!(rendered("div", &[Value::Int(-9), Value::Int(2)]), "-4");
+        assert_eq!(rendered("mod", &[Value::Int(-9), Value::Int(2)]), "-1");
+        assert_eq!(rendered("div", &[Value::Int(7), Value::Int(2)]), "3");
     }
 
     #[test]
     fn max_and_min_fold_over_their_arguments() {
         // The fixture's `{{ max 1 3 2 }}`, `{{ max 2 8 3 }}`, and their minima.
         assert_eq!(
-            rendered(
-                "max",
-                &[Value::Number(1.0), Value::Number(3.0), Value::Number(2.0)]
-            ),
+            rendered("max", &[Value::Int(1), Value::Int(3), Value::Int(2)]),
             "3"
         );
         assert_eq!(
-            rendered(
-                "max",
-                &[Value::Number(2.0), Value::Number(8.0), Value::Number(3.0)]
-            ),
+            rendered("max", &[Value::Int(2), Value::Int(8), Value::Int(3)]),
             "8"
         );
         assert_eq!(
-            rendered(
-                "min",
-                &[Value::Number(1.0), Value::Number(3.0), Value::Number(2.0)]
-            ),
+            rendered("min", &[Value::Int(1), Value::Int(3), Value::Int(2)]),
             "1"
         );
         assert_eq!(
-            rendered(
-                "min",
-                &[Value::Number(2.0), Value::Number(8.0), Value::Number(3.0)]
-            ),
+            rendered("min", &[Value::Int(2), Value::Int(8), Value::Int(3)]),
             "2"
         );
     }
@@ -604,28 +718,25 @@ mod tests {
     fn floor_and_ceil_return_whole_numbers() {
         // The fixture's `{{ floor 1.8 }}` and `{{ ceil 1.2 }}`, and the negative
         // cases `Math.Floor` and `Math.Ceiling` define.
-        assert_eq!(rendered("floor", &[Value::Number(1.8)]), "1");
-        assert_eq!(rendered("ceil", &[Value::Number(1.2)]), "2");
-        assert_eq!(rendered("floor", &[Value::Number(-1.2)]), "-2");
-        assert_eq!(rendered("ceil", &[Value::Number(-1.2)]), "-1");
-        assert_eq!(rendered("floor", &[Value::Number(3.0)]), "3");
+        assert_eq!(rendered("floor", &[Value::Float(1.8)]), "1");
+        assert_eq!(rendered("ceil", &[Value::Float(1.2)]), "2");
+        assert_eq!(rendered("floor", &[Value::Float(-1.2)]), "-2");
+        assert_eq!(rendered("ceil", &[Value::Float(-1.2)]), "-1");
+        assert_eq!(rendered("floor", &[Value::Int(3)]), "3");
     }
 
     #[test]
     fn round_uses_the_places_and_threshold_arguments() {
         // The fixture's `{{ round 1.5 0 }}`, `{{ round 123.2329999 2 0.3 }}`, and
         // `{{ round 123.233 2 0.3 }}`.
-        assert_eq!(
-            rendered("round", &[Value::Number(1.5), Value::Number(0.0)]),
-            "2"
-        );
+        assert_eq!(rendered("round", &[Value::Float(1.5), Value::Int(0)]), "2");
         assert_eq!(
             rendered(
                 "round",
                 &[
-                    Value::Number(123.232_999_9),
-                    Value::Number(2.0),
-                    Value::Number(0.3)
+                    Value::Float(123.232_999_9),
+                    Value::Int(2),
+                    Value::Float(0.3)
                 ]
             ),
             "123.23"
@@ -633,25 +744,15 @@ mod tests {
         assert_eq!(
             rendered(
                 "round",
-                &[
-                    Value::Number(123.233),
-                    Value::Number(2.0),
-                    Value::Number(0.3)
-                ]
+                &[Value::Float(123.233), Value::Int(2), Value::Float(0.3)]
             ),
             "123.24"
         );
         // Without a threshold the fraction rounds at a half.
+        assert_eq!(rendered("round", &[Value::Float(1.4), Value::Int(0)]), "1");
+        assert_eq!(rendered("round", &[Value::Float(1.5), Value::Int(0)]), "2");
         assert_eq!(
-            rendered("round", &[Value::Number(1.4), Value::Number(0.0)]),
-            "1"
-        );
-        assert_eq!(
-            rendered("round", &[Value::Number(1.5), Value::Number(0.0)]),
-            "2"
-        );
-        assert_eq!(
-            rendered("round", &[Value::Number(1.2345), Value::Number(2.0)]),
+            rendered("round", &[Value::Float(1.2345), Value::Int(2)]),
             "1.23"
         );
     }
@@ -662,11 +763,11 @@ mod tests {
         // so a negative half rounds toward zero: this is not Go's `math.Round`,
         // which rounds a half away from zero, and not banker's rounding either.
         assert_eq!(
-            rendered("round", &[Value::Number(-1.5), Value::Number(0.0)]),
+            rendered("round", &[Value::Float(-1.5), Value::Int(0)]),
             "-1"
         );
         assert_eq!(
-            rendered("round", &[Value::Number(-1.6), Value::Number(0.0)]),
+            rendered("round", &[Value::Float(-1.6), Value::Int(0)]),
             "-2"
         );
     }
@@ -676,7 +777,7 @@ mod tests {
         // `Pow10` throws outside -28 to 28, because a `decimal` cannot hold it.
         for places in [-29.0, 29.0] {
             let error =
-                crate::call("round", &[Value::Number(1.5), Value::Number(places)]).unwrap_err();
+                crate::call("round", &[Value::Float(1.5), Value::Float(places)]).unwrap_err();
             assert!(matches!(error, Error::InvalidArgument { .. }), "{error}");
         }
     }
@@ -686,18 +787,12 @@ mod tests {
         // The fixture's `{{ addf 1.2 2.3 }}`, `{{ add1f 3.4 }}`, `{{ subf 5 1.5 }}`,
         // and `{{ divf 7 2 }}`.
         assert_eq!(
-            rendered("addf", &[Value::Number(1.2), Value::Number(2.3)]),
+            rendered("addf", &[Value::Float(1.2), Value::Float(2.3)]),
             "3.5"
         );
-        assert_eq!(rendered("add1f", &[Value::Number(3.4)]), "4.4");
-        assert_eq!(
-            rendered("subf", &[Value::Number(5.0), Value::Number(1.5)]),
-            "3.5"
-        );
-        assert_eq!(
-            rendered("divf", &[Value::Number(7.0), Value::Number(2.0)]),
-            "3.5"
-        );
+        assert_eq!(rendered("add1f", &[Value::Float(3.4)]), "4.4");
+        assert_eq!(rendered("subf", &[Value::Int(5), Value::Float(1.5)]), "3.5");
+        assert_eq!(rendered("divf", &[Value::Int(7), Value::Int(2)]), "3.5");
     }
 
     #[test]
@@ -707,29 +802,23 @@ mod tests {
         assert_eq!(
             rendered(
                 "addf",
-                &[Value::Number(1.1), Value::Number(2.2), Value::Number(3.3)]
+                &[Value::Float(1.1), Value::Float(2.2), Value::Float(3.3)]
             ),
             "6.6"
         );
         assert_eq!(
             rendered(
                 "subf",
-                &[Value::Number(5.5), Value::Number(2.2), Value::Number(1.0)]
+                &[Value::Float(5.5), Value::Float(2.2), Value::Int(1)]
             ),
             "2.3"
         );
         assert_eq!(
-            rendered(
-                "mulf",
-                &[Value::Number(1.5), Value::Number(2.0), Value::Number(2.0)]
-            ),
-            "6"
+            rendered("mulf", &[Value::Float(1.5), Value::Int(2), Value::Int(2)]),
+            "6.0"
         );
         assert_eq!(
-            rendered(
-                "divf",
-                &[Value::Number(10.0), Value::Number(4.0), Value::Number(2.0)]
-            ),
+            rendered("divf", &[Value::Int(10), Value::Int(4), Value::Int(2)]),
             "1.25"
         );
     }
@@ -743,7 +832,7 @@ mod tests {
         assert_eq!(
             rendered(
                 "mulf",
-                &[Value::Number(2.1), Value::Number(5.2), Value::Number(1.3)]
+                &[Value::Float(2.1), Value::Float(5.2), Value::Float(1.3)]
             ),
             "14.196000000000003"
         );
@@ -755,17 +844,11 @@ mod tests {
         // minimum is a float even though the maximum is a whole number, so
         // these compare as numbers rather than as their rendered text.
         assert_eq!(
-            rendered(
-                "maxf",
-                &[Value::Number(1.4), Value::Number(2.0), Value::Number(3.0)]
-            ),
+            rendered("maxf", &[Value::Float(1.4), Value::Int(2), Value::Int(3)]),
             "3"
         );
         assert_eq!(
-            rendered(
-                "minf",
-                &[Value::Number(1.4), Value::Number(2.0), Value::Number(3.0)]
-            ),
+            rendered("minf", &[Value::Float(1.4), Value::Int(2), Value::Int(3)]),
             "1.4"
         );
     }
@@ -778,23 +861,10 @@ mod tests {
         //     {{ mulf 1.5 2 }}                              -> 3.0
         //     {{ $value := addf 1.0 2.0 }}{{ kindOf $value }} -> float64
         //
-        // `Value::Number` is an `f64` rendered by Go's `text/template` rules,
-        // where 1.5 * 2 is the whole number 3, so the same values render as `3`
-        // and report `int`. Returning a string would make the second case
-        // report `string` and would make `{{ if (addf 0 0) }}` true where the
-        // reference's zero number is empty, so the number is kept and the two
-        // renderings are recorded here instead.
-        assert_eq!(
-            rendered("mulf", &[Value::Number(1.5), Value::Number(2.0)]),
-            "3"
-        );
-        assert_eq!(
-            rendered("addf", &[Value::Number(1.0), Value::Number(2.0)]),
-            "3"
-        );
-        // A float result is still a number, and a zero one is still empty.
-        let zero = crate::call("addf", &[Value::Number(0.0), Value::Number(0.0)]).unwrap();
-        assert_eq!(zero, Value::Number(0.0));
+        assert_eq!(rendered("mulf", &[Value::Float(1.5), Value::Int(2)]), "3.0");
+        assert_eq!(rendered("addf", &[Value::Int(1), Value::Int(2)]), "3");
+        let zero = crate::call("addf", &[Value::Int(0), Value::Int(0)]).unwrap();
+        assert_eq!(zero, Value::Int(0));
         assert!(zero.is_empty());
     }
 
@@ -804,13 +874,10 @@ mod tests {
         // infinity; the reference throws for both. None of those is an answer a
         // rendered value can carry, so all four are errors.
         for (helper, arguments) in [
-            ("div", vec![Value::Number(1.0), Value::Number(0.0)]),
-            ("mod", vec![Value::Number(1.0), Value::Number(0.0)]),
-            ("divf", vec![Value::Number(1.0), Value::Number(0.0)]),
-            (
-                "divf",
-                vec![Value::Number(1.0), Value::Number(2.0), Value::Number(0.0)],
-            ),
+            ("div", vec![Value::Int(1), Value::Int(0)]),
+            ("mod", vec![Value::Int(1), Value::Int(0)]),
+            ("divf", vec![Value::Int(1), Value::Int(0)]),
+            ("divf", vec![Value::Int(1), Value::Int(2), Value::Int(0)]),
         ] {
             let error = crate::call(helper, &arguments).unwrap_err();
             assert!(
@@ -826,15 +893,15 @@ mod tests {
         // The fixture's `{{ atoi "42" }}`, `{{ int64 42 }}`, `{{ int true }}`,
         // `{{ int 102.9 }}`, and `{{ float64 true }}`.
         assert_eq!(rendered("atoi", &[Value::String("42".to_owned())]), "42");
-        assert_eq!(rendered("int64", &[Value::Number(42.0)]), "42");
+        assert_eq!(rendered("int64", &[Value::Int(42)]), "42");
         assert_eq!(rendered("int", &[Value::Bool(true)]), "1");
-        assert_eq!(rendered("int", &[Value::Number(102.9)]), "102");
+        assert_eq!(rendered("int", &[Value::Float(102.9)]), "102");
         assert_eq!(rendered("float64", &[Value::Bool(true)]), "1");
         // `Integer` and `Float` are one method, so `int`, `int64`, and `atoi`
         // agree, and a boolean is one or zero for both.
         assert_eq!(rendered("int", &[Value::Bool(false)]), "0");
-        assert_eq!(rendered("int64", &[Value::Number(102.9)]), "102");
-        assert_eq!(rendered("atoi", &[Value::Number(102.9)]), "102");
+        assert_eq!(rendered("int64", &[Value::Float(102.9)]), "102");
+        assert_eq!(rendered("atoi", &[Value::Float(102.9)]), "102");
         // A decimal string is truncated rather than refused, because the
         // reference parses it with `decimal.TryParse` first.
         assert_eq!(rendered("int", &[Value::String("42.9".to_owned())]), "42");
@@ -846,7 +913,7 @@ mod tests {
             rendered("float64", &[Value::String("1.5".to_owned())]),
             "1.5"
         );
-        assert_eq!(rendered("float64", &[Value::Number(7.0)]), "7");
+        assert_eq!(rendered("float64", &[Value::Int(7)]), "7");
     }
 
     #[test]
@@ -883,7 +950,7 @@ mod tests {
         assert_eq!(rendered("toDecimal", &[Value::String("0".to_owned())]), "0");
         // A number argument is rendered first, so 64 becomes the digits `64`
         // and then 0o64, which is 52.
-        assert_eq!(rendered("toDecimal", &[Value::Number(64.0)]), "52");
+        assert_eq!(rendered("toDecimal", &[Value::Int(64)]), "52");
     }
 
     #[test]
@@ -905,23 +972,20 @@ mod tests {
         // `Round` is the only helper that takes a range of counts.
         let cases = [
             ("add1", vec![]),
-            ("add1", vec![Value::Number(1.0), Value::Number(2.0)]),
-            ("sub", vec![Value::Number(1.0)]),
-            (
-                "div",
-                vec![Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)],
-            ),
-            ("mod", vec![Value::Number(1.0)]),
+            ("add1", vec![Value::Int(1), Value::Int(2)]),
+            ("sub", vec![Value::Int(1)]),
+            ("div", vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+            ("mod", vec![Value::Int(1)]),
             ("floor", vec![]),
-            ("ceil", vec![Value::Number(1.0), Value::Number(2.0)]),
-            ("round", vec![Value::Number(1.5)]),
+            ("ceil", vec![Value::Int(1), Value::Int(2)]),
+            ("round", vec![Value::Float(1.5)]),
             (
                 "round",
                 vec![
-                    Value::Number(1.5),
-                    Value::Number(0.0),
-                    Value::Number(0.5),
-                    Value::Number(0.5),
+                    Value::Float(1.5),
+                    Value::Int(0),
+                    Value::Float(0.5),
+                    Value::Float(0.5),
                 ],
             ),
             ("mul", vec![]),
@@ -930,11 +994,11 @@ mod tests {
             ("mulf", vec![]),
             ("maxf", vec![]),
             ("minf", vec![]),
-            ("subf", vec![Value::Number(1.0)]),
-            ("divf", vec![Value::Number(1.0)]),
+            ("subf", vec![Value::Int(1)]),
+            ("divf", vec![Value::Int(1)]),
             ("add1f", vec![]),
             ("int", vec![]),
-            ("float64", vec![Value::Number(1.0), Value::Number(2.0)]),
+            ("float64", vec![Value::Int(1), Value::Int(2)]),
             ("atoi", vec![]),
             ("toDecimal", vec![]),
         ];
@@ -965,7 +1029,7 @@ mod tests {
             ("add", vec![Value::String("abc".to_owned())]),
             ("int", vec![Value::String("abc".to_owned())]),
             ("float64", vec![Value::String("abc".to_owned())]),
-            ("addf", vec![Value::List(vec![Value::Number(1.0)])]),
+            ("addf", vec![Value::List(vec![Value::Int(1)])]),
             ("floor", vec![Value::Null]),
         ] {
             let error = crate::call(helper, &arguments).unwrap_err();
@@ -980,9 +1044,9 @@ mod tests {
     fn an_out_of_range_result_is_an_error() {
         // The reference's `decimal` cannot hold `1e300 * 1e300`, and a
         // `+Inf` rendered into a value file would be worse than a failure.
-        let error = crate::call("mulf", &[Value::Number(1e300), Value::Number(1e300)]).unwrap_err();
+        let error = crate::call("mulf", &[Value::Float(1e300), Value::Float(1e300)]).unwrap_err();
         assert!(matches!(error, Error::InvalidArgument { .. }), "{error}");
-        let error = crate::call("floor", &[Value::Number(f64::INFINITY)]).unwrap_err();
+        let error = crate::call("floor", &[Value::Float(f64::INFINITY)]).unwrap_err();
         assert!(matches!(error, Error::InvalidArgument { .. }), "{error}");
     }
 }

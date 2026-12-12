@@ -59,21 +59,20 @@ fn dispatch(
     arguments: &[Value],
     context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
-    let _ = context;
     let result = match name {
-        "regexMatch" => matches_pattern(name, arguments, false),
-        "mustRegexMatch" => matches_pattern(name, arguments, true),
-        "regexFind" => find(name, arguments, false),
-        "mustRegexFind" => find(name, arguments, true),
-        "regexFindAll" => find_all(name, arguments, false),
-        "mustRegexFindAll" => find_all(name, arguments, true),
-        "regexReplaceAll" => replace(name, arguments, false, false),
-        "mustRegexReplaceAll" => replace(name, arguments, false, true),
-        "regexReplaceAllLiteral" => replace(name, arguments, true, false),
-        "mustRegexReplaceAllLiteral" => replace(name, arguments, true, true),
-        "regexSplit" => split(name, arguments, false),
-        "mustRegexSplit" => split(name, arguments, true),
-        "regexQuoteMeta" => quote_meta(name, arguments),
+        "regexMatch" => matches_pattern(name, arguments, false, context),
+        "mustRegexMatch" => matches_pattern(name, arguments, true, context),
+        "regexFind" => find(name, arguments, false, context),
+        "mustRegexFind" => find(name, arguments, true, context),
+        "regexFindAll" => find_all(name, arguments, false, context),
+        "mustRegexFindAll" => find_all(name, arguments, true, context),
+        "regexReplaceAll" => replace(name, arguments, false, false, context),
+        "mustRegexReplaceAll" => replace(name, arguments, false, true, context),
+        "regexReplaceAllLiteral" => replace(name, arguments, true, false, context),
+        "mustRegexReplaceAllLiteral" => replace(name, arguments, true, true, context),
+        "regexSplit" => split(name, arguments, false, context),
+        "mustRegexSplit" => split(name, arguments, true, context),
+        "regexQuoteMeta" => quote_meta(name, arguments, context),
         _ => return None,
     };
     Some(result)
@@ -90,9 +89,9 @@ pub(super) fn takes_rendered_strings(_name: &str) -> bool {
 /// A compiled pattern, a subject, and the budget one search runs against.
 struct Call<'a> {
     helper: &'a str,
-    source: String,
     program: engine::Program,
     subject: String,
+    limits: crate::Limits,
 }
 
 impl<'a> Call<'a> {
@@ -102,69 +101,133 @@ impl<'a> Call<'a> {
         arguments: &[Value],
         pattern: usize,
         subject: usize,
+        context: &Context<'_>,
     ) -> Result<Self, Error> {
-        let source = text(helper, &arguments[pattern])?;
-        let program = engine::compile(&source).map_err(|message| {
-            invalid(
-                helper,
-                format!("cannot compile the pattern {source:?}: {message}"),
-            )
+        let limits = *context.limits();
+        let source = bounded_text(
+            helper,
+            &arguments[pattern],
+            limits.max_bytes.min(engine::MAX_PATTERN),
+        )?;
+        let program = engine::compile_with(&source, limits).map_err(|message| {
+            compilation_limit(&message, limits)
+                .unwrap_or_else(|| invalid(helper, "cannot compile regex pattern"))
         })?;
-        let subject = text(helper, &arguments[subject])?;
+        let subject = bounded_text(
+            helper,
+            &arguments[subject],
+            limits.max_bytes.min(engine::MAX_SUBJECT),
+        )?;
         Ok(Self {
             helper,
-            source,
             program,
             subject,
+            limits,
         })
     }
 
     /// Builds a matcher over this call's subject.
     fn matcher(&self) -> engine::Matcher<'_> {
-        engine::Matcher::new(&self.program, &self.subject)
+        engine::Matcher::with_limits(&self.program, &self.subject, self.limits)
     }
 
     /// Reports a failure from inside the matcher.
     fn failed(&self, message: &str) -> Error {
-        invalid(
-            self.helper,
-            format!("cannot evaluate the pattern {:?}: {message}", self.source),
-        )
+        match message {
+            engine::LIMIT_MATCHES => resource(
+                "regex matches",
+                self.limits.max_items.min(engine::MAX_RESULTS),
+            ),
+            engine::LIMIT_OUTPUT => resource(
+                "regex output bytes",
+                self.limits.max_bytes.min(engine::MAX_OUTPUT),
+            ),
+            engine::LIMIT => resource(
+                "regex work",
+                self.limits.max_work.min(engine::MAX_STEPS as usize),
+            ),
+            _ if message.contains("steps") || message.contains("alternatives") => resource(
+                "regex work",
+                self.limits.max_work.min(engine::MAX_STEPS as usize),
+            ),
+            _ => invalid(self.helper, "cannot evaluate regex"),
+        }
     }
 
     /// Reports the absence of a match for a `must*` helper.
     fn no_match(&self) -> Error {
-        invalid(
-            self.helper,
-            format!(
-                "the pattern {:?} does not match, and this helper requires a match",
-                self.source
-            ),
-        )
+        invalid(self.helper, "pattern does not match")
     }
+}
+
+fn bounded_text(helper: &str, value: &Value, limit: usize) -> Result<String, Error> {
+    if let Value::String(s) | Value::Object { display: s, .. } = value
+        && s.len() > limit
+    {
+        return Err(resource("regex bytes", limit));
+    }
+    let result = text(helper, value)?;
+    if result.len() > limit {
+        return Err(resource("regex bytes", limit));
+    }
+    Ok(result)
+}
+
+fn resource(resource: &'static str, limit: usize) -> Error {
+    Error::ResourceLimit { resource, limit }
+}
+
+fn compilation_limit(message: &str, limits: crate::Limits) -> Option<Error> {
+    let (category, ceiling) = match message {
+        engine::LIMIT_DEPTH => ("regex group depth", limits.max_depth.min(engine::MAX_DEPTH)),
+        engine::LIMIT_PROGRAM => ("regex instructions", engine::MAX_PROGRAM),
+        engine::LIMIT => (
+            "regex compilation work",
+            limits.max_work.min(engine::MAX_STEPS as usize),
+        ),
+        _ => return None,
+    };
+    Some(resource(category, ceiling))
 }
 
 /// `RegexMatch` and `MustRegexMatch`: whether the pattern matches the subject.
 ///
 /// `RegexMatch` answers `false` for a pattern that will not compile, which is
 /// the one place the reference catches the failure instead of raising it.
-fn matches_pattern(helper: &str, arguments: &[Value], required: bool) -> Result<Value, Error> {
+fn matches_pattern(
+    helper: &str,
+    arguments: &[Value],
+    required: bool,
+    context: &Context<'_>,
+) -> Result<Value, Error> {
     arity(helper, arguments.len(), 2, Some(2))?;
     if !required {
         // `RegexMatch` wraps its body in a `catch (ArgumentException)`, and an
         // uncompilable pattern is the only failure that catch is for. An argument
         // that is not text at all is a caller error and is still reported, and so
         // is a pattern that compiles but exceeds the step budget.
-        let source = text(helper, &arguments[0])?;
-        let Ok(program) = engine::compile(&source) else {
-            return Ok(Value::Bool(false));
+        let limits = *context.limits();
+        let source = bounded_text(
+            helper,
+            &arguments[0],
+            limits.max_bytes.min(engine::MAX_PATTERN),
+        )?;
+        let program = match engine::compile_with(&source, limits) {
+            Ok(program) => program,
+            Err(message) => {
+                return compilation_limit(&message, limits).map_or(Ok(Value::Bool(false)), Err);
+            }
         };
-        let subject = text(helper, &arguments[1])?;
+        let subject = bounded_text(
+            helper,
+            &arguments[1],
+            limits.max_bytes.min(engine::MAX_SUBJECT),
+        )?;
         let call = Call {
             helper,
-            source,
             program,
             subject,
+            limits,
         };
         let mut matcher = call.matcher();
         let found = matcher
@@ -172,7 +235,7 @@ fn matches_pattern(helper: &str, arguments: &[Value], required: bool) -> Result<
             .map_err(|message| call.failed(&message))?;
         return Ok(Value::Bool(found.is_some()));
     }
-    let call = Call::new(helper, arguments, 0, 1)?;
+    let call = Call::new(helper, arguments, 0, 1, context)?;
     let mut matcher = call.matcher();
     let found = matcher
         .find_at(0)
@@ -181,9 +244,14 @@ fn matches_pattern(helper: &str, arguments: &[Value], required: bool) -> Result<
 }
 
 /// `RegexFind` and `MustRegexFind`: the leftmost match, or the empty string.
-fn find(helper: &str, arguments: &[Value], required: bool) -> Result<Value, Error> {
+fn find(
+    helper: &str,
+    arguments: &[Value],
+    required: bool,
+    context: &Context<'_>,
+) -> Result<Value, Error> {
     arity(helper, arguments.len(), 2, Some(2))?;
-    let call = Call::new(helper, arguments, 0, 1)?;
+    let call = Call::new(helper, arguments, 0, 1, context)?;
     let mut matcher = call.matcher();
     let found = matcher
         .find_at(0)
@@ -198,9 +266,14 @@ fn find(helper: &str, arguments: &[Value], required: bool) -> Result<Value, Erro
 }
 
 /// `RegexFindAll` and `MustRegexFindAll`: every match, or the first `count`.
-fn find_all(helper: &str, arguments: &[Value], required: bool) -> Result<Value, Error> {
+fn find_all(
+    helper: &str,
+    arguments: &[Value],
+    required: bool,
+    context: &Context<'_>,
+) -> Result<Value, Error> {
     arity(helper, arguments.len(), 3, Some(3))?;
-    let call = Call::new(helper, arguments, 0, 1)?;
+    let call = Call::new(helper, arguments, 0, 1, context)?;
     let count = match_count(helper, &arguments[2])?;
     let mut matcher = call.matcher();
     let found = matcher
@@ -226,21 +299,24 @@ fn replace(
     arguments: &[Value],
     literal: bool,
     required: bool,
+    context: &Context<'_>,
 ) -> Result<Value, Error> {
     arity(helper, arguments.len(), 3, Some(3))?;
-    let call = Call::new(helper, arguments, 0, 2)?;
-    let replacement = text(helper, &arguments[1])?;
+    let call = Call::new(helper, arguments, 0, 2, context)?;
+    let replacement = bounded_text(
+        helper,
+        &arguments[1],
+        context.limits().max_bytes.min(engine::MAX_SUBJECT),
+    )?;
     let mut matcher = call.matcher();
-    if required
-        && matcher
-            .find_at(0)
-            .map_err(|message| call.failed(&message))?
-            .is_none()
-    {
+    let first = matcher
+        .find_at(0)
+        .map_err(|message| call.failed(&message))?;
+    if required && first.is_none() {
         return Err(call.no_match());
     }
     let replaced = matcher
-        .replace_all(&replacement, literal)
+        .replace_all(&replacement, literal, first)
         .map_err(|message| call.failed(&message))?;
     Ok(Value::String(replaced))
 }
@@ -250,32 +326,42 @@ fn replace(
 /// A count of zero is no pieces at all, which is the reference's own special
 /// case, a negative count is every piece, and a positive count leaves the rest
 /// of the subject in the last piece.
-fn split(helper: &str, arguments: &[Value], required: bool) -> Result<Value, Error> {
+fn split(
+    helper: &str,
+    arguments: &[Value],
+    required: bool,
+    context: &Context<'_>,
+) -> Result<Value, Error> {
     arity(helper, arguments.len(), 3, Some(3))?;
-    let call = Call::new(helper, arguments, 0, 1)?;
+    let call = Call::new(helper, arguments, 0, 1, context)?;
     let count = match_count(helper, &arguments[2])?;
     if count == 0 {
         return Ok(Value::List(Vec::new()));
     }
     let mut matcher = call.matcher();
-    if required
-        && matcher
-            .find_at(0)
-            .map_err(|message| call.failed(&message))?
-            .is_none()
-    {
+    let first = matcher
+        .find_at(0)
+        .map_err(|message| call.failed(&message))?;
+    if required && first.is_none() {
         return Err(call.no_match());
     }
     let pieces = matcher
-        .split(count)
+        .split(count, first)
         .map_err(|message| call.failed(&message))?;
     Ok(Value::List(pieces.into_iter().map(Value::String).collect()))
 }
 
 /// `RegexQuoteMeta`: the value with every metacharacter escaped.
-fn quote_meta(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn quote_meta(helper: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity(helper, arguments.len(), 1, Some(1))?;
-    let value = text(helper, &arguments[0])?;
+    let limit = context.limits().max_bytes.min(engine::MAX_SUBJECT);
+    let value = bounded_text(helper, &arguments[0], limit)?;
+    let size = value
+        .len()
+        .saturating_add(value.chars().filter(|c| META.contains(c)).count());
+    if size > limit {
+        return Err(resource("regex bytes", limit));
+    }
     let mut quoted = String::with_capacity(value.len());
     for character in value.chars() {
         if META.contains(&character) {
@@ -295,8 +381,12 @@ fn quote_meta(helper: &str, arguments: &[Value]) -> Result<Value, Error> {
 fn match_count(helper: &str, value: &Value) -> Result<i64, Error> {
     match value {
         Value::Bool(flag) => Ok(i64::from(*flag)),
+        Value::Int(number) => Ok(*number),
+        Value::Uint(number) => {
+            i64::try_from(*number).map_err(|_| invalid(helper, "match count out of range"))
+        }
         #[allow(clippy::cast_possible_truncation)]
-        Value::Number(number) if number.is_finite() => Ok(number.trunc() as i64),
+        Value::Float(number) if number.is_finite() => Ok(number.trunc() as i64),
         Value::String(text) => {
             let trimmed = text.trim();
             if let Ok(count) = trimmed.parse::<i64>() {
@@ -305,16 +395,10 @@ fn match_count(helper: &str, value: &Value) -> Result<i64, Error> {
             match trimmed.parse::<f64>() {
                 #[allow(clippy::cast_possible_truncation)]
                 Ok(count) if count.is_finite() => Ok(count.trunc() as i64),
-                _ => Err(invalid(
-                    helper,
-                    format!("cannot read {trimmed:?} as a match count"),
-                )),
+                _ => Err(invalid(helper, "invalid match count")),
             }
         }
-        other => Err(invalid(
-            helper,
-            format!("cannot read {} as a match count", other.render()),
-        )),
+        _ => Err(invalid(helper, "invalid match count")),
     }
 }
 
@@ -324,6 +408,17 @@ fn match_count(helper: &str, value: &Value) -> Result<i64, Error> {
 /// runs that list over the subject's characters, trying each start position and
 /// backtracking through an explicit stack of pending alternatives.
 mod engine {
+    pub(super) const MAX_PATTERN: usize = 64 * 1024;
+    pub(super) const MAX_SUBJECT: usize = 1024 * 1024;
+    pub(super) const MAX_PROGRAM: usize = 100_000;
+    pub(super) const MAX_DEPTH: usize = 64;
+    pub(super) const LIMIT_DEPTH: &str = "group depth limit exceeded";
+    pub(super) const LIMIT_PROGRAM: &str = "compiled instruction limit exceeded";
+    pub(super) const MAX_RESULTS: usize = 10_000;
+    pub(super) const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+    pub(super) const LIMIT: &str = "regex resource limit exceeded";
+    pub(super) const LIMIT_MATCHES: &str = "regex match count limit exceeded";
+    pub(super) const LIMIT_OUTPUT: &str = "regex output byte limit exceeded";
     /// How many instructions one search may execute.
     ///
     /// A pattern that matches a long subject in one pass needs about one step
@@ -374,8 +469,23 @@ mod engine {
         captures: Vec<Option<usize>>,
     }
 
-    /// Compiles a pattern.
+    #[cfg(test)]
     pub(super) fn compile(pattern: &str) -> Result<Program, String> {
+        compile_with(pattern, crate::Limits::new())
+    }
+
+    /// Compiles a pattern, bounding depth and work as well as the program.
+    pub(super) fn compile_with(pattern: &str, limits: crate::Limits) -> Result<Program, String> {
+        if pattern.len() > MAX_PATTERN {
+            return Err(LIMIT.to_owned());
+        }
+        let max_steps = u32::try_from(limits.max_work)
+            .unwrap_or(u32::MAX)
+            .min(MAX_STEPS);
+        let steps = u32::try_from(pattern.len()).unwrap_or(u32::MAX);
+        if steps > max_steps {
+            return Err(LIMIT.to_owned());
+        }
         let mut parser = Parser {
             characters: pattern.chars().collect(),
             index: 0,
@@ -384,10 +494,17 @@ mod engine {
             names: Vec::new(),
             group_count: 0,
             choices: 0,
-            steps: 0,
+            steps,
+            max_steps,
+            depth: 0,
+            max_depth: limits.max_depth.min(MAX_DEPTH),
+            bare_flag_depth: None,
         };
         let mut instructions = Vec::new();
         parser.parse_alternate(&mut instructions)?;
+        if instructions.len() >= MAX_PROGRAM {
+            return Err(LIMIT_PROGRAM.to_owned());
+        }
         if let Some(character) = parser.peek() {
             return Err(format!("unexpected {character:?}"));
         }
@@ -406,14 +523,41 @@ mod engine {
     pub(super) struct Matcher<'a> {
         program: &'a Program,
         input: Vec<char>,
+        steps: u32,
+        max_steps: u32,
+        max_results: usize,
+        max_output: usize,
+        captures: Vec<Option<usize>>,
+        pending: Vec<Pending>,
+        entered: Vec<usize>,
+        entering: Vec<usize>,
     }
 
     impl<'a> Matcher<'a> {
         /// Builds a matcher for a subject.
+        #[cfg(test)]
         pub(super) fn new(program: &'a Program, subject: &str) -> Self {
+            Self::with_limits(program, subject, crate::Limits::default())
+        }
+
+        pub(super) fn with_limits(
+            program: &'a Program,
+            subject: &str,
+            limits: crate::Limits,
+        ) -> Self {
             Self {
                 program,
                 input: subject.chars().collect(),
+                steps: 0,
+                max_steps: u32::try_from(limits.max_work)
+                    .unwrap_or(u32::MAX)
+                    .min(MAX_STEPS),
+                max_results: limits.max_items.min(MAX_RESULTS),
+                max_output: limits.max_bytes.min(MAX_OUTPUT),
+                captures: vec![None; program.group_count * 2],
+                pending: Vec::new(),
+                entered: vec![NONE; program.choices],
+                entering: vec![NONE; program.choices],
             }
         }
 
@@ -440,9 +584,11 @@ mod engine {
         pub(super) fn find_at(&mut self, from: usize) -> Result<Option<Found>, String> {
             // The budget covers the whole search rather than one start position,
             // so a long subject cannot multiply the work by its own length.
-            let mut steps = 0u32;
+            let mut steps = self.steps;
             for start in from..=self.input.len() {
-                if let Some(found) = self.run(start, &mut steps)? {
+                let result = self.run(start, &mut steps);
+                self.steps = steps;
+                if let Some(found) = result? {
                     return Ok(Some(found));
                 }
             }
@@ -456,21 +602,34 @@ mod engine {
         /// the value an instruction computes a call away from the state it
         /// updates, which is the one thing a backtracking matcher must not do.
         #[allow(clippy::too_many_lines)]
-        fn run(&self, start: usize, steps: &mut u32) -> Result<Option<Found>, String> {
-            let mut captures: Vec<Option<usize>> = vec![None; self.program.group_count * 2];
-            let mut pending: Vec<Pending> = Vec::new();
+        fn run(&mut self, start: usize, steps: &mut u32) -> Result<Option<Found>, String> {
+            let reset = self
+                .captures
+                .len()
+                .saturating_add(self.entered.len().saturating_mul(2))
+                .saturating_add(self.pending.len());
+            *steps = steps.saturating_add(u32::try_from(reset).unwrap_or(u32::MAX));
+            if *steps > self.max_steps {
+                return Err(LIMIT.to_owned());
+            }
+            self.captures.fill(None);
+            self.pending.clear();
+            self.entered.fill(NONE);
+            self.entering.fill(NONE);
+            let mut captures = std::mem::take(&mut self.captures);
+            let mut pending = std::mem::take(&mut self.pending);
             // Where on the stack each loop put its current choice point, which is
             // how its back edge finds that point again.
-            let mut entered: Vec<usize> = vec![NONE; self.program.choices];
+            let mut entered = std::mem::take(&mut self.entered);
             // The position each loop entered its current iteration at, kept even
             // after that iteration's choice point is spent, so the back edge can
             // still tell an iteration that consumed nothing from one that did.
-            let mut entering: Vec<usize> = vec![NONE; self.program.choices];
+            let mut entering = std::mem::take(&mut self.entering);
             let mut counter = 0usize;
             let mut position = start;
-            loop {
+            let result = (|| loop {
                 *steps += 1;
-                if *steps > MAX_STEPS {
+                if *steps > self.max_steps {
                     return Err("the pattern needs more steps than this crate allows".to_owned());
                 }
                 // **Indexed with `get`, not `[]`.** `counter` is maintained by this
@@ -542,6 +701,11 @@ mod engine {
                         }
                     }
                     Instruction::Class(class) => {
+                        let work = self.program.classes[class].ranges.len().saturating_mul(3);
+                        *steps = steps.saturating_add(u32::try_from(work).unwrap_or(u32::MAX));
+                        if *steps > self.max_steps {
+                            return Err(LIMIT.to_owned());
+                        }
                         if self
                             .consumes(position, |found| self.program.classes[class].matches(found))
                         {
@@ -566,6 +730,11 @@ mod engine {
                         fallback,
                         choice,
                     } => {
+                        *steps =
+                            steps.saturating_add(u32::try_from(captures.len()).unwrap_or(u32::MAX));
+                        if *steps > self.max_steps {
+                            return Err(LIMIT.to_owned());
+                        }
                         if pending.len() >= MAX_PENDING as usize {
                             return Err(
                                 "the pattern holds more alternatives than this crate allows"
@@ -630,6 +799,12 @@ mod engine {
                             // boundaries behind, and in `(a*)*b` the match Go
                             // reports for group one is the first iteration's.
                             let index = entered[loop_number];
+                            *steps = steps.saturating_add(
+                                u32::try_from(pending.len() - index).unwrap_or(u32::MAX),
+                            );
+                            if *steps > self.max_steps {
+                                return Err(LIMIT.to_owned());
+                            }
                             captures = std::mem::take(&mut pending[index].captures);
                             pending.remove(index);
                             entered[loop_number] = NONE;
@@ -651,6 +826,10 @@ mod engine {
                             .last()
                             .is_some_and(|frame| frame.choice == Choice::Branch(alternation))
                         {
+                            *steps = steps.saturating_add(1);
+                            if *steps > self.max_steps {
+                                return Err(LIMIT.to_owned());
+                            }
                             pending.pop();
                         }
                         if !backtrack(
@@ -677,14 +856,24 @@ mod engine {
                         }
                     }
                     Instruction::Match => {
+                        *steps =
+                            steps.saturating_add(u32::try_from(captures.len()).unwrap_or(u32::MAX));
+                        if *steps > self.max_steps {
+                            return Err(LIMIT.to_owned());
+                        }
                         return Ok(Some(Found {
                             start,
                             end: position,
-                            captures,
+                            captures: captures.clone(),
                         }));
                     }
                 }
-            }
+            })();
+            self.captures = captures;
+            self.pending = pending;
+            self.entered = entered;
+            self.entering = entering;
+            result
         }
 
         /// Reports whether the instruction accepts the character at `position`.
@@ -726,6 +915,15 @@ mod engine {
         /// the character at the current position rather than past the match. A
         /// negative count is every match, as `-1` is in Go.
         pub(super) fn matches(&mut self, count: i64) -> Result<Vec<Found>, String> {
+            self.matches_from_first(count, None, false)
+        }
+
+        fn matches_from_first(
+            &mut self,
+            count: i64,
+            mut first: Option<Found>,
+            presearched: bool,
+        ) -> Result<Vec<Found>, String> {
             let limit = if count < 0 {
                 None
             } else {
@@ -740,7 +938,12 @@ mod engine {
                 if limit.is_some_and(|limit| found.len() >= limit) {
                     break;
                 }
-                let Some(found_match) = self.find_at(position)? else {
+                let next = if position == 0 && presearched {
+                    first.take()
+                } else {
+                    self.find_at(position)?
+                };
+                let Some(found_match) = next else {
                     break;
                 };
                 let mut accepted = true;
@@ -748,8 +951,8 @@ mod engine {
                     accepted = previous_end != Some(found_match.start);
                     // At the end of the subject there is no character to step
                     // over, so the scan steps past the end instead.
-                    position = if position < self.input.len() {
-                        position + 1
+                    position = if found_match.start < self.input.len() {
+                        found_match.start + 1
                     } else {
                         self.input.len() + 1
                     };
@@ -758,6 +961,9 @@ mod engine {
                 }
                 previous_end = Some(found_match.end);
                 if accepted {
+                    if found.len() >= self.max_results {
+                        return Err(LIMIT_MATCHES.to_owned());
+                    }
                     found.push(found_match);
                 }
             }
@@ -770,7 +976,11 @@ mod engine {
         /// the subject in the last piece, which is Go's `Split`. An empty subject
         /// with a non-empty pattern is one empty piece, which is also Go's rule
         /// and the reason an empty pattern and an unmatched pattern differ.
-        pub(super) fn split(&mut self, count: i64) -> Result<Vec<String>, String> {
+        pub(super) fn split(
+            &mut self,
+            count: i64,
+            first: Option<Found>,
+        ) -> Result<Vec<String>, String> {
             if self.input.is_empty() && !self.program.empty_pattern {
                 return Ok(vec![String::new()]);
             }
@@ -779,7 +989,7 @@ mod engine {
             } else {
                 usize::try_from(count).ok()
             };
-            let matches = self.matches(count)?;
+            let matches = self.matches_from_first(count, first, true)?;
             let mut pieces: Vec<String> = Vec::new();
             let mut begin = 0usize;
             let mut end = 0usize;
@@ -813,35 +1023,95 @@ mod engine {
             &mut self,
             replacement: &str,
             literal: bool,
+            mut first: Option<Found>,
         ) -> Result<String, String> {
             let mut output = String::new();
+            let template = if literal {
+                Vec::new()
+            } else {
+                self.charge(replacement.len())?;
+                parse_template(replacement)
+            };
             let mut position = 0usize;
             let mut last_end = 0usize;
+            let mut replacements = 0;
             while position <= self.input.len() {
-                let Some(found) = self.find_at(position)? else {
+                let next = if position == 0 {
+                    first.take()
+                } else {
+                    self.find_at(position)?
+                };
+                let Some(found) = next else {
                     break;
                 };
-                output.push_str(&self.slice(last_end, found.start));
+                self.append_slice(&mut output, last_end, found.start)?;
                 if found.end > last_end || found.start == 0 {
+                    if replacements >= self.max_results {
+                        return Err(LIMIT_MATCHES.to_owned());
+                    }
+                    replacements += 1;
                     if literal {
-                        output.push_str(replacement);
+                        self.charge(replacement.len())?;
+                        append_bounded(&mut output, replacement, self.max_output)?;
                     } else {
-                        self.expand(&mut output, &found, replacement);
+                        for part in &template {
+                            self.charge(1)?;
+                            match part {
+                                TemplatePart::Text(text) => {
+                                    self.charge(text.len())?;
+                                    append_bounded(&mut output, text, self.max_output)?;
+                                }
+                                TemplatePart::Group(name) => {
+                                    self.charge(name.len().saturating_mul(
+                                        self.program.names.len().saturating_add(1),
+                                    ))?;
+                                    if let Some((start, end)) = self.group_range(&found, name) {
+                                        self.append_slice(&mut output, start, end)?;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 last_end = found.end;
                 // Advance at least one character. At the end of the subject there
                 // is no character to step over, so the scan steps past the end.
-                position = if position < found.end {
+                position = if found.start < found.end {
                     found.end
-                } else if position < self.input.len() {
-                    position + 1
+                } else if found.start < self.input.len() {
+                    found.start + 1
                 } else {
                     self.input.len() + 1
                 };
             }
-            output.push_str(&self.slice(last_end, self.input.len()));
+            self.append_slice(&mut output, last_end, self.input.len())?;
             Ok(output)
+        }
+
+        fn charge(&mut self, amount: usize) -> Result<(), String> {
+            self.steps = self
+                .steps
+                .saturating_add(u32::try_from(amount).unwrap_or(u32::MAX));
+            if self.steps > self.max_steps {
+                return Err(LIMIT.to_owned());
+            }
+            Ok(())
+        }
+
+        fn append_slice(
+            &mut self,
+            out: &mut String,
+            start: usize,
+            end: usize,
+        ) -> Result<(), String> {
+            self.charge(end.saturating_sub(start))?;
+            for character in &self.input[start..end] {
+                if out.len().saturating_add(character.len_utf8()) > self.max_output {
+                    return Err(LIMIT_OUTPUT.to_owned());
+                }
+                out.push(*character);
+            }
+            Ok(())
         }
 
         /// Expands a replacement against a match, as `ExpandGoRegexReplacement`
@@ -850,45 +1120,12 @@ mod engine {
         /// `$1` and `${1}` name a group, `$$` is one dollar, a lone `$` is one
         /// dollar, and a name that is neither a group number nor a named group
         /// expands to nothing.
-        fn expand(&self, output: &mut String, found: &Found, replacement: &str) {
-            let template: Vec<char> = replacement.chars().collect();
-            let mut index = 0usize;
-            while index < template.len() {
-                if template[index] != '$' {
-                    output.push(template[index]);
-                    index += 1;
-                    continue;
-                }
-                if index + 1 == template.len() {
-                    output.push('$');
-                    index += 1;
-                    continue;
-                }
-                if template[index + 1] == '$' {
-                    output.push('$');
-                    index += 2;
-                    continue;
-                }
-                let Some((name, next)) = extract_name(&template, index + 1) else {
-                    // A `$` that names nothing is a dollar, and the character
-                    // after it is read again.
-                    output.push('$');
-                    index += 1;
-                    continue;
-                };
-                index = next;
-                if let Some(text) = self.group_text(found, &name) {
-                    output.push_str(&text);
-                }
-            }
-        }
-
         /// Returns the text a replacement's group name refers to.
         ///
         /// `$0` is the whole match, as it is in Go. A group that took no part in
         /// the match refers to nothing, which is what an unmatched group expands
         /// to there as well.
-        fn group_text(&self, found: &Found, name: &str) -> Option<String> {
+        fn group_range(&self, found: &Found, name: &str) -> Option<(usize, usize)> {
             let group = match group_number(name) {
                 Some(group) => group,
                 None => {
@@ -900,15 +1137,69 @@ mod engine {
                 }
             };
             if group == 0 {
-                return Some(self.slice(found.start, found.end));
+                return Some((found.start, found.end));
             }
             if group > self.program.group_count {
                 return None;
             }
             let start = (*found.captures.get((group - 1) * 2)?)?;
             let end = (*found.captures.get((group - 1) * 2 + 1)?)?;
-            Some(self.slice(start, end))
+            Some((start, end))
         }
+    }
+
+    enum TemplatePart {
+        Text(String),
+        Group(String),
+    }
+
+    fn append_bounded(out: &mut String, text: &str, limit: usize) -> Result<(), String> {
+        if out.len().checked_add(text.len()).is_none_or(|n| n > limit) {
+            return Err(LIMIT_OUTPUT.to_owned());
+        }
+        out.push_str(text);
+        Ok(())
+    }
+
+    fn parse_template(replacement: &str) -> Vec<TemplatePart> {
+        let chars: Vec<char> = replacement.chars().collect();
+        let mut next_close = vec![None; chars.len() + 1];
+        for i in (0..chars.len()).rev() {
+            next_close[i] = if chars[i] == '}' {
+                Some(i)
+            } else {
+                next_close[i + 1]
+            };
+        }
+        let mut result = Vec::new();
+        let mut literal = String::new();
+        let mut index = 0;
+        while index < chars.len() {
+            if chars[index] != '$' {
+                literal.push(chars[index]);
+                index += 1;
+                continue;
+            }
+            if chars.get(index + 1) == Some(&'$') {
+                literal.push('$');
+                index += 2;
+                continue;
+            }
+            if let Some((name, next)) = extract_name(&chars, &next_close, index + 1) {
+                if !literal.is_empty() {
+                    result.push(TemplatePart::Text(std::mem::take(&mut literal)));
+                }
+                result.push(TemplatePart::Group(name));
+                index = next;
+            } else {
+                literal.push('$');
+                index += 1;
+            }
+        }
+        if !literal.is_empty() {
+            result.push(TemplatePart::Text(literal));
+        }
+        result
     }
 
     /// Restores the most recent pending alternative, reporting whether there was
@@ -965,10 +1256,14 @@ mod engine {
     ///
     /// A name is the letters, digits, and underscores after the `$`; a `{` form
     /// that is never closed is not a name at all.
-    fn extract_name(template: &[char], start: usize) -> Option<(String, usize)> {
+    fn extract_name(
+        template: &[char],
+        next_close: &[Option<usize>],
+        start: usize,
+    ) -> Option<(String, usize)> {
         if template.get(start) == Some(&'{') {
             let name_start = start + 1;
-            let name_end = name_start + template[name_start..].iter().position(|c| *c == '}')?;
+            let name_end = next_close[name_start]?;
             return Some((
                 template[name_start..name_end].iter().collect(),
                 name_end + 1,
@@ -1124,6 +1419,10 @@ mod engine {
         /// How many choice points have been compiled, which names the next one.
         choices: usize,
         steps: u32,
+        max_steps: u32,
+        depth: usize,
+        max_depth: usize,
+        bare_flag_depth: Option<usize>,
     }
 
     /// One item of a character class.
@@ -1158,9 +1457,15 @@ mod engine {
 
         /// Counts one step of parsing, which bounds a pathologically long pattern.
         fn parse_step(&mut self) -> Result<(), String> {
-            self.steps += 1;
-            if self.steps > MAX_STEPS {
-                return Err("the pattern is longer than this crate allows".to_owned());
+            self.charge(1)
+        }
+
+        fn charge(&mut self, amount: usize) -> Result<(), String> {
+            self.steps = self
+                .steps
+                .saturating_add(u32::try_from(amount).unwrap_or(u32::MAX));
+            if self.steps > self.max_steps {
+                return Err(LIMIT.to_owned());
             }
             Ok(())
         }
@@ -1168,9 +1473,14 @@ mod engine {
         /// Parses `branch ("|" branch)*` into `output`.
         fn parse_alternate(&mut self, output: &mut Vec<Instruction>) -> Result<(), String> {
             let mut branches: Vec<Vec<Instruction>> = Vec::new();
+            let mut size = 0usize;
             loop {
                 let mut branch = Vec::new();
                 self.parse_sequence(&mut branch)?;
+                size = size.saturating_add(branch.len()).saturating_add(2);
+                if output.len().saturating_add(size).saturating_add(1) > MAX_PROGRAM {
+                    return Err(LIMIT_PROGRAM.to_owned());
+                }
                 branches.push(branch);
                 if !self.eat('|') {
                     break;
@@ -1179,6 +1489,7 @@ mod engine {
             // A branch is parsed into its own list, so its jump targets are
             // relative to where that list starts. `append` moves them, which is
             // what makes a group body's own loop land in the right place.
+            self.charge(size)?;
             if branches.len() == 1 {
                 append(output, &branches[0]);
                 return Ok(());
@@ -1189,7 +1500,9 @@ mod engine {
             // make an alternation that matched nothing succeed as an empty match
             // at the same offset: `cat|dog` would match the empty string at the
             // start of `hotdog` instead of finding `dog` three characters in.
-            let size: usize = branches.iter().map(|branch| branch.len() + 2).sum();
+            if output.len().saturating_add(size).saturating_add(1) > MAX_PROGRAM {
+                return Err(LIMIT_PROGRAM.to_owned());
+            }
             let fail = output.len() + size;
             let end = fail + 1;
             let alternation = self.next_choice();
@@ -1223,6 +1536,9 @@ mod engine {
                 }
                 self.parse_step()?;
                 self.parse_repeated(output)?;
+                if output.len() > MAX_PROGRAM {
+                    return Err(LIMIT_PROGRAM.to_owned());
+                }
             }
             Ok(())
         }
@@ -1248,6 +1564,13 @@ mod engine {
                 _ => None,
             };
             let Some((min, max)) = bounds else {
+                if output
+                    .len()
+                    .checked_add(atom.len())
+                    .is_none_or(|size| size >= MAX_PROGRAM)
+                {
+                    return Err(LIMIT_PROGRAM.to_owned());
+                }
                 append(output, &atom);
                 return Ok(());
             };
@@ -1265,6 +1588,20 @@ mod engine {
             if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
                 return Err("a quantifier cannot follow a quantifier".to_owned());
             }
+            let copies = max.unwrap_or(min.saturating_add(1)) as usize;
+            let size = atom
+                .len()
+                .checked_mul(copies)
+                .and_then(|n| n.checked_add(copies.saturating_add(2)))
+                .ok_or_else(|| LIMIT_PROGRAM.to_owned())?;
+            if output
+                .len()
+                .checked_add(size)
+                .is_none_or(|n| n > MAX_PROGRAM)
+            {
+                return Err(LIMIT_PROGRAM.to_owned());
+            }
+            self.charge(size)?;
             self.emit_repeat(&atom, min, max, greedy, output);
             Ok(())
         }
@@ -1305,9 +1642,7 @@ mod engine {
                 ));
             }
             if min > MAX_REPEAT || max.is_some_and(|max| max > MAX_REPEAT) {
-                return Err(format!(
-                    "a repeat count above {MAX_REPEAT} is not supported"
-                ));
+                return Err(LIMIT.to_owned());
             }
             Ok(Some((min, max)))
         }
@@ -1385,6 +1720,23 @@ mod engine {
 
         /// Parses a group, which may capture, name its capture, or set flags.
         fn parse_group(&mut self, output: &mut Vec<Instruction>) -> Result<(), String> {
+            if self.depth >= self.max_depth {
+                return Err(LIMIT_DEPTH.to_owned());
+            }
+            self.depth += 1;
+            let restore = self.flags;
+            let result = self.parse_group_inner(output);
+            // Bare flag settings apply to the remainder of the current group.
+            // Other group forms restore their enclosing flags.
+            if self.bare_flag_depth != Some(self.depth) {
+                self.flags = restore;
+            }
+            self.bare_flag_depth = None;
+            self.depth -= 1;
+            result
+        }
+
+        fn parse_group_inner(&mut self, output: &mut Vec<Instruction>) -> Result<(), String> {
             self.index += 1;
             let mut name = None;
             let mut capture = true;
@@ -1410,19 +1762,20 @@ mod engine {
                         if self.eat(':') {
                             // A flag group restores the previous flags when it
                             // closes, so its body is parsed with its own.
-                            return self.parse_flagged_group(output, capture, name, flags);
+                            return self.parse_flagged_group(output, false, None, flags);
                         }
                         if !self.eat(')') {
                             return Err("a flag setting ends with ) or starts a group".to_owned());
                         }
                         self.flags = flags;
+                        self.bare_flag_depth = Some(self.depth);
                         return Ok(());
                     }
                 }
             }
             if capture {
                 if self.group_count >= MAX_GROUPS {
-                    return Err("the pattern has too many capture groups".to_owned());
+                    return Err(LIMIT.to_owned());
                 }
                 self.group_count += 1;
                 let group = self.group_count;
@@ -1465,7 +1818,7 @@ mod engine {
                 return self.expect(')');
             }
             if self.group_count >= MAX_GROUPS {
-                return Err("the pattern has too many capture groups".to_owned());
+                return Err(LIMIT.to_owned());
             }
             self.group_count += 1;
             let group = self.group_count;
@@ -1839,6 +2192,96 @@ mod tests {
     use super::{META, engine, match_count};
     use crate::{Error, Value};
 
+    #[test]
+    fn configured_match_and_output_limits_are_errors() {
+        let mut limits = crate::Limits {
+            max_work: 2,
+            ..crate::Limits::default()
+        };
+        let context = crate::Context::default().with_limits(limits);
+        assert!(matches!(
+            crate::call_with("regexMatch", &[text("a+"), text("aaaa")], &context),
+            Err(Error::ResourceLimit { .. })
+        ));
+        limits.max_work = 10_000;
+        limits.max_bytes = 4;
+        let context = crate::Context::default().with_limits(limits);
+        assert!(matches!(
+            crate::call_with(
+                "regexReplaceAllLiteral",
+                &[text("a"), text("zz"), text("aaaa")],
+                &context
+            ),
+            Err(Error::ResourceLimit { .. })
+        ));
+    }
+
+    // Compiler and VM resource boundaries are security-critical.
+    #[test]
+    fn bounds_regex_compilation_and_restores_group_flags() {
+        let deep = format!("{}a{}", "(?:".repeat(65), ")".repeat(65));
+        assert!(call("regexMatch", &[text(&deep), text("a")]).is_err());
+        assert!(call("regexMatch", &[text("(?:a{1000}){1000}"), text("a")]).is_err());
+        assert_eq!(rendered("regexMatch", &["(?:(?i)a)b", "AB"]), "false");
+        assert_eq!(rendered("regexMatch", &["(?:(?i)a)b", "Ab"]), "true");
+        assert_eq!(rendered("regexMatch", &["[", "x"]), "false");
+    }
+
+    #[test]
+    fn compilation_caps_are_resource_errors() {
+        for pattern in [
+            "a{1001}".to_owned(),
+            "()".repeat(65),
+            vec!["a{1000}"; 101].join("|"),
+        ] {
+            assert!(matches!(
+                call("regexMatch", &[text(&pattern), text("a")]),
+                Err(Error::ResourceLimit { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn scratch_and_replacement_share_the_work_budget() {
+        let mut limits = crate::Limits {
+            max_work: 50,
+            ..crate::Limits::default()
+        };
+        let context = crate::Context::default().with_limits(limits);
+        assert!(matches!(
+            crate::call_with(
+                "regexMatch",
+                &[text("(a)(b)(c)z"), text("xxxxxxxx")],
+                &context
+            ),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert!(matches!(
+            crate::call_with(
+                "regexReplaceAll",
+                &[text("a"), text("$0$0$0$0$0$0$0$0"), text("aaaa")],
+                &context
+            ),
+            Err(Error::ResourceLimit { .. })
+        ));
+        limits.max_bytes = 3;
+        let context = crate::Context::default().with_limits(limits);
+        assert!(matches!(
+            crate::call_with("regexQuoteMeta", &[text("...")], &context),
+            Err(Error::ResourceLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn empty_matches_advance_from_the_found_offset() {
+        assert_eq!(rendered("regexReplaceAll", &["$", "X", "abc"]), "abcX");
+        assert_eq!(rendered("mustRegexReplaceAll", &["$", "X", "abc"]), "abcX");
+        assert_eq!(rendered("regexReplaceAll", &["a", "${${", "a"]), "${${");
+        assert_eq!(rendered("regexMatch", &["(?i:a)(?-i:b)", "Ab"]), "true");
+        assert_eq!(rendered("regexMatch", &["(?i:a)(?-i:b)", "AB"]), "false");
+        assert_eq!(rendered("regexReplaceAll", &["(?i:a)(b)", "$1", "Ab"]), "b");
+    }
+
     /// Calls a helper with text arguments and renders the result.
     fn rendered(helper: &str, arguments: &[&str]) -> String {
         let arguments: Vec<Value> = arguments
@@ -1856,7 +2299,7 @@ mod tests {
     }
 
     fn number(value: f64) -> Value {
-        Value::Number(value)
+        Value::Float(value)
     }
 
     fn text(value: &str) -> Value {
@@ -2336,7 +2779,7 @@ mod tests {
             .find_at(0)
             .expect_err("a pattern whose alternatives multiply must be reported");
         assert!(
-            error.contains("steps") || error.contains("alternatives"),
+            error == engine::LIMIT || error.contains("steps") || error.contains("alternatives"),
             "{error}"
         );
 

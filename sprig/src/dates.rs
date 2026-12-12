@@ -38,21 +38,9 @@
 //! from the reference and the one thing in this module that cannot be made
 //! exact without a new dependency.
 //!
-//! # `now` reads a clock
-//!
-//! Every other helper in this crate is a function of its arguments, and this
-//! module's other helpers are no exception: none of them looks at the current
-//! time. `now` is the single exception, and it is not reproducible — a template
-//! that uses it renders differently on every run, which is the property the rest
-//! of the crate exists to preserve. It is implemented because the reference
-//! registers it and a template written against the reference needs it, but a
-//! Compose file that has to render identically on a laptop and in a pipeline
-//! should not use it. `ago` has the same caveat in a milder form: it measures
-//! against the current time, so its output moves even though the argument does
-//! not.
+//! `now` and `ago` use the caller-supplied UTC timestamp on `Context`.
 
 use std::fmt::Write as _;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::support;
 use crate::{Context, Error, Value};
@@ -74,6 +62,7 @@ const HTML_DATE_LAYOUT: &str = "2006-01-02";
 /// The reference falls back to `DateTimeOffset.MinValue.ToString("O")`, which is
 /// this exact text. `mustToDate` is the form that reports the problem instead.
 const MINIMUM_DATE: &str = "0001-01-01T00:00:00.0000000+00:00";
+const MAX_FRACTION_WIDTH: usize = 64;
 
 /// The months, both spellings, indexed by month number.
 const MONTHS: [(&str, &str); 12] = [
@@ -112,24 +101,62 @@ fn dispatch(
     arguments: &[Value],
     context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
-    let _ = context;
+    if !matches!(
+        name,
+        "now"
+            | "date"
+            | "dateInZone"
+            | "date_in_zone"
+            | "htmlDate"
+            | "htmlDateInZone"
+            | "dateModify"
+            | "date_modify"
+            | "mustDateModify"
+            | "must_date_modify"
+            | "toDate"
+            | "mustToDate"
+            | "ago"
+            | "duration"
+            | "durationRound"
+            | "unixEpoch"
+    ) {
+        return None;
+    }
+    let max_bytes = 16_384
+        .min(context.limits().max_bytes)
+        .min(context.limits().max_work);
+    if arguments.iter().any(|value| {
+        matches!(value,
+            Value::String(text) | Value::Object { display: text, .. } |
+            Value::Method { helper: text, .. } if text.len() > max_bytes)
+    }) {
+        return Some(Err(crate::limit("date input bytes", max_bytes)));
+    }
+    let output_bytes = context.limits().max_bytes;
     let result = match name {
-        "now" => now(name, arguments),
-        "date" => date(name, arguments),
-        "dateInZone" | "date_in_zone" => date_in_zone(name, arguments),
-        "htmlDate" => html_date(name, arguments),
-        "htmlDateInZone" => html_date_in_zone(name, arguments),
+        "now" => now(name, arguments, context),
+        "date" => date(name, arguments, output_bytes),
+        "dateInZone" | "date_in_zone" => date_in_zone(name, arguments, output_bytes),
+        "htmlDate" => html_date(name, arguments, output_bytes),
+        "htmlDateInZone" => html_date_in_zone(name, arguments, output_bytes),
         "dateModify" | "date_modify" => date_modify(name, arguments, false),
         "mustDateModify" | "must_date_modify" => date_modify(name, arguments, true),
         "toDate" => to_date(name, arguments, false),
         "mustToDate" => to_date(name, arguments, true),
-        "ago" => ago(name, arguments),
+        "ago" => ago(name, arguments, context),
         "duration" => duration(name, arguments),
         "durationRound" => duration_round(name, arguments),
         "unixEpoch" => unix_epoch(name, arguments),
         _ => return None,
     };
-    Some(result)
+    Some(result.and_then(|value| {
+        if let Value::String(text) = &value
+            && text.len() > context.limits().max_bytes
+        {
+            return Err(crate::limit("output bytes", context.limits().max_bytes));
+        }
+        Ok(value)
+    }))
 }
 
 /// Reports whether this module's helper wants rendered string arguments.
@@ -152,12 +179,15 @@ pub(super) fn takes_rendered_strings(_name: &str) -> bool {
 
 /// The current instant, in the reference's round-trip spelling.
 ///
-/// This is the reference's `Now`, which is `DateTimeOffset.UtcNow.ToString("O")`.
-/// It is the one helper in the crate that reads a clock, so a template that
-/// calls it does not render reproducibly; see the module documentation.
-fn now(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+/// The timestamp must be provided by the caller.
+fn now(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 0, Some(0))?;
-    Ok(Value::String(format_round_trip(&Instant::now())))
+    Ok(Value::String(format_round_trip(&clock(name, context)?)))
+}
+
+fn clock(name: &str, context: &Context<'_>) -> Result<Instant, Error> {
+    let (seconds, nanos) = context.unix_timestamp().ok_or(Error::MissingClock)?;
+    build(seconds, nanos, 0).ok_or_else(|| crate::invalid(name, "a clock timestamp within range"))
 }
 
 /// Formats a time with a layout, as `date FMT TIME` does.
@@ -165,7 +195,7 @@ fn now(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 /// With two arguments the layout is the first one, as the reference's `Date`
 /// takes it. With one argument the layout is Go's reference time, which is the
 /// form upstream Sprig documents and the only way to write `{{ date now }}`.
-fn date(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn date(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 1, Some(2))?;
     let (layout, value) = if arguments.len() == 2 {
         (
@@ -179,42 +209,52 @@ fn date(name: &str, arguments: &[Value]) -> Result<Value, Error> {
         )
     };
     let instant = parse_date(name, &value)?;
-    Ok(Value::String(format_layout(&layout, &instant)))
+    format_layout(&layout, &instant, limit).map(Value::String)
 }
 
 /// Formats a time in a named zone, as `dateInZone FMT TIME ZONE` does.
 ///
 /// Both spellings of the reference's name are the same helper, and so are both
 /// spellings of the `must` forms below.
-fn date_in_zone(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn date_in_zone(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 3, Some(3))?;
     let layout = support::text(name, &arguments[0])?;
     let value = support::text(name, &arguments[1])?;
     let zone = support::text(name, &arguments[2])?;
     let instant = parse_date(name, &value)?;
-    let instant = instant.in_offset(zone_offset(&zone));
-    Ok(Value::String(format_layout(&layout, &instant)))
+    let instant = build(
+        instant.seconds,
+        instant.nanoseconds,
+        zone_offset(name, &zone)?,
+    )
+    .ok_or_else(|| crate::invalid(name, "a date within range"))?;
+    format_layout(&layout, &instant, limit).map(Value::String)
 }
 
 /// Renders the date part alone, as `htmlDate TIME` does.
 ///
 /// The reference does not convert zones here: it formats the offset the time was
 /// written in, so `htmlDate` of a time with an offset is that offset's date.
-fn html_date(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn html_date(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 1, Some(1))?;
     let value = support::text(name, &arguments[0])?;
     let instant = parse_date(name, &value)?;
-    Ok(Value::String(format_layout(HTML_DATE_LAYOUT, &instant)))
+    format_layout(HTML_DATE_LAYOUT, &instant, limit).map(Value::String)
 }
 
 /// Renders the date part alone in a named zone, as `htmlDateInZone TIME ZONE`.
-fn html_date_in_zone(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn html_date_in_zone(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 2, Some(2))?;
     let value = support::text(name, &arguments[0])?;
     let zone = support::text(name, &arguments[1])?;
     let instant = parse_date(name, &value)?;
-    let instant = instant.in_offset(zone_offset(&zone));
-    Ok(Value::String(format_layout(HTML_DATE_LAYOUT, &instant)))
+    let instant = build(
+        instant.seconds,
+        instant.nanoseconds,
+        zone_offset(name, &zone)?,
+    )
+    .ok_or_else(|| crate::invalid(name, "a date within range"))?;
+    format_layout(HTML_DATE_LAYOUT, &instant, limit).map(Value::String)
 }
 
 /// Adds a duration to a time, as `dateModify DURATION TIME` does.
@@ -255,6 +295,7 @@ fn date_modify(name: &str, arguments: &[Value], must: bool) -> Result<Value, Err
 fn to_date(name: &str, arguments: &[Value], must: bool) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 2, Some(2))?;
     let layout = support::text(name, &arguments[0])?;
+    check_fraction_width(&layout)?;
     let value = support::text(name, &arguments[1])?;
     match parse_with_layout(&layout, &value) {
         Some(instant) => Ok(Value::String(format_round_trip(&instant))),
@@ -269,14 +310,15 @@ fn to_date(name: &str, arguments: &[Value], must: bool) -> Result<Value, Error> 
 /// halfway point, and then formats the result the way Go formats a duration made
 /// of whole seconds: hours, minutes, and seconds, with a component left out only
 /// when it is zero and no larger one is present.
-fn ago(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn ago(name: &str, arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 1, Some(1))?;
+    let now = clock(name, context)?;
     let value = support::text(name, &arguments[0])?;
     let instant = parse_date(name, &value)?;
-    let elapsed = Instant::now().nanoseconds_since(&instant);
+    let elapsed = now.nanoseconds_since(&instant);
     // `Math.Round(elapsed.TotalSeconds, MidpointRounding.AwayFromZero)`.
-    let seconds = (elapsed as f64 / 1_000_000_000.0).round();
-    let nanoseconds = (seconds * 1_000_000_000.0) as i128;
+    let seconds = (elapsed.abs() + 500_000_000) / 1_000_000_000 * elapsed.signum();
+    let nanoseconds = seconds * 1_000_000_000;
     Ok(Value::String(format_go_duration(nanoseconds)))
 }
 
@@ -287,15 +329,28 @@ fn ago(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 /// than an error. A fraction is truncated, so `duration 61.9` is `1m1s`.
 fn duration(name: &str, arguments: &[Value]) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 1, Some(1))?;
-    let seconds = arguments[0].as_number().trunc();
-    let seconds = if seconds.is_finite() {
-        seconds.clamp(i64::MIN as f64, i64::MAX as f64) as i64
-    } else {
-        0
+    let seconds = match &arguments[0] {
+        Value::Int(value) => i128::from(*value),
+        Value::Uint(value) => i128::from(*value),
+        Value::String(value) => {
+            let value = value.trim();
+            value
+                .parse::<i64>()
+                .map(i128::from)
+                .or_else(|_| value.parse::<u64>().map(i128::from))
+                .unwrap_or_else(|_| {
+                    i128::from(
+                        value
+                            .parse()
+                            .ok()
+                            .and_then(crate::truncated_i64)
+                            .unwrap_or(0),
+                    )
+                })
+        }
+        other => i128::from(crate::truncated_i64(other.as_f64()).unwrap_or(0)),
     };
-    Ok(Value::String(format_go_duration(
-        i128::from(seconds) * 1_000_000_000,
-    )))
+    Ok(Value::String(format_go_duration(seconds * 1_000_000_000)))
 }
 
 /// Rounds a duration to its largest whole unit, as `durationRound DURATION`.
@@ -322,7 +377,9 @@ fn duration(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 fn duration_round(name: &str, arguments: &[Value]) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 1, Some(1))?;
     let nanoseconds = match &arguments[0] {
-        Value::Number(value) => count_ticks(*value),
+        Value::Int(value) => i128::from(*value / 100) * 100,
+        Value::Uint(value) => i128::from(*value / 100) * 100,
+        Value::Float(value) => count_ticks(*value),
         other => {
             let text = support::text(name, other)?;
             match parse_go_duration(&text) {
@@ -330,46 +387,33 @@ fn duration_round(name: &str, arguments: &[Value]) -> Result<Value, Error> {
                 // Not a duration, so it is a count if it is a number at all.
                 // A count the ladder cannot show is `0s`, which is also what the
                 // reference gives text that is neither, so the two agree.
-                None => count_ticks(other.as_number()),
+                None => text
+                    .parse::<i128>()
+                    .map_or_else(|_| count_ticks(other.as_f64()), |value| value / 100 * 100),
             }
         }
     };
 
-    let seconds = (nanoseconds as f64 / 1_000_000_000.0).abs();
-    let days = seconds / 86_400.0;
-    let hours = seconds / 3_600.0;
-    let minutes = seconds / 60.0;
-    let unit;
-    let value = if days > 365.0 {
-        unit = "y";
-        days / 365.0
-    } else if days > 30.0 {
-        unit = "mo";
-        days / 30.0
-    } else if days > 1.0 {
-        unit = "d";
-        days
-    } else if hours > 1.0 {
-        unit = "h";
-        hours
-    } else if minutes > 1.0 {
-        unit = "m";
-        minutes
-    } else if seconds > 1.0 {
-        unit = "s";
-        seconds
-    } else {
-        return Ok(Value::String("0s".to_owned()));
-    };
-    Ok(Value::String(format!("{}{unit}", whole(value.floor()))))
+    let magnitude = nanoseconds.unsigned_abs();
+    for (unit, seconds) in [
+        ("y", 365 * 86_400_u128),
+        ("mo", 30 * 86_400),
+        ("d", 86_400),
+        ("h", 3_600),
+        ("m", 60),
+        ("s", 1),
+    ] {
+        let scale = seconds * 1_000_000_000;
+        if magnitude > scale {
+            return Ok(Value::String(format!("{}{unit}", magnitude / scale)));
+        }
+    }
+    Ok(Value::String("0s".to_owned()))
 }
 
 /// Renders a Unix timestamp, as `unixEpoch TIME` does.
 ///
-/// The result is a string rather than a number because the crate's number model
-/// is a `float64` rendered the way Go renders one, which is `1.560458379e+09` at
-/// this magnitude. The reference's own fixture expects `1560458379`, and a
-/// timestamp is a count of whole seconds, so it is written out as one.
+/// The reference returns a string containing the count of whole seconds.
 fn unix_epoch(name: &str, arguments: &[Value]) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 1, Some(1))?;
     let value = support::text(name, &arguments[0])?;
@@ -408,21 +452,8 @@ fn format_go_duration(nanoseconds: i128) -> String {
 /// The reference divides the count by 100 and multiplies by a tick, which is a
 /// count of nanoseconds truncated to a whole tick.
 fn count_ticks(count: f64) -> i128 {
-    let ticks = if count.is_finite() {
-        count.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
-    } else {
-        0
-    };
+    let ticks = crate::truncated_i64(count).unwrap_or(0);
     i128::from(ticks / 100) * 100
-}
-
-/// Renders a whole number without a fractional part.
-fn whole(value: f64) -> i64 {
-    if value.is_finite() {
-        value.clamp(i64::MIN as f64, i64::MAX as f64) as i64
-    } else {
-        0
-    }
 }
 
 /// Renders an offset the way the reference's translated layouts do.
@@ -449,26 +480,6 @@ struct Instant {
 }
 
 impl Instant {
-    /// The current time, in UTC.
-    fn now() -> Self {
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        Self {
-            seconds: i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX),
-            nanoseconds: since_epoch.subsec_nanos(),
-            offset: 0,
-        }
-    }
-
-    /// The same moment, written in another offset.
-    ///
-    /// The epoch seconds do not change: only the offset the civil fields are
-    /// read in does, which is what a zone conversion is.
-    fn in_offset(&self, offset: i32) -> Self {
-        Self { offset, ..*self }
-    }
-
     /// This instant shifted by a signed number of nanoseconds.
     ///
     /// # Errors
@@ -476,30 +487,21 @@ impl Instant {
     /// Returns an error when the shift leaves the range of a date, which is
     /// what the reference's `DateTimeOffset.Add` throws for.
     fn add_nanoseconds(&self, helper: &str, nanoseconds: i128) -> Result<Self, Error> {
-        let total =
-            i128::from(self.seconds) * 1_000_000_000 + i128::from(self.nanoseconds) + nanoseconds;
+        let total = (i128::from(self.seconds) * 1_000_000_000 + i128::from(self.nanoseconds))
+            .checked_add(nanoseconds)
+            .ok_or_else(|| crate::invalid(helper, "a date within range"))?;
         let seconds = total.div_euclid(1_000_000_000);
         let remainder = total.rem_euclid(1_000_000_000);
         let seconds =
             i64::try_from(seconds).map_err(|_| crate::invalid(helper, "a date within range"))?;
-        let civil = Civil::of(Instant {
-            seconds,
-            nanoseconds: u32::try_from(remainder).unwrap_or(0),
-            offset: self.offset,
-        });
-        if !(1..=9_999).contains(&civil.year) {
-            return Err(crate::invalid(helper, "a date within range"));
-        }
-        Ok(Self {
-            seconds,
-            nanoseconds: u32::try_from(remainder).unwrap_or(0),
-            offset: self.offset,
-        })
+        build(seconds, u32::try_from(remainder).unwrap_or(0), self.offset)
+            .ok_or_else(|| crate::invalid(helper, "a date within range"))
     }
 
     /// The signed number of nanoseconds from `other` to this instant.
     fn nanoseconds_since(&self, other: &Self) -> i128 {
-        i128::from(self.seconds - other.seconds) * 1_000_000_000 + i128::from(self.nanoseconds)
+        (i128::from(self.seconds) - i128::from(other.seconds)) * 1_000_000_000
+            + i128::from(self.nanoseconds)
             - i128::from(other.nanoseconds)
     }
 
@@ -644,7 +646,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 /// other spellings; the ones here are the ones an ISO 8601 timestamp and the
 /// reference's own round-trip output use, and both of those are covered.
 fn parse_date(helper: &str, value: &str) -> Result<Instant, Error> {
-    parse(value).ok_or_else(|| crate::invalid(helper, format!("cannot read {value:?} as a date")))
+    parse(value).ok_or_else(|| crate::invalid(helper, "a valid date"))
 }
 
 /// The month and day a day-of-the-year names, which is what a `002` layout
@@ -675,17 +677,21 @@ fn parse(value: &str) -> Option<Instant> {
 
 /// Builds an instant from its parts, refusing a date no offset can hold.
 fn build(seconds: i64, nanoseconds: u32, offset: i32) -> Option<Instant> {
+    if nanoseconds >= 1_000_000_000 || offset.unsigned_abs() > 14 * 3600 || offset % 60 != 0 {
+        return None;
+    }
+    let min = days_from_civil(1, 1, 1) * 86_400;
+    let max = days_from_civil(10_000, 1, 1) * 86_400 - 1;
+    let local = seconds.checked_add(i64::from(offset))?;
+    if !(min..=max).contains(&seconds) || !(min..=max).contains(&local) {
+        return None;
+    }
     let instant = Instant {
         seconds,
         nanoseconds,
         offset,
     };
-    let year = Civil::of(instant).year;
-    if (1..=9_999).contains(&year) {
-        Some(instant)
-    } else {
-        None
-    }
+    Some(instant)
 }
 
 /// Parses an ISO 8601 date, with an optional time and offset.
@@ -805,7 +811,7 @@ fn parse_iso_time(bytes: &[u8], index: &mut usize) -> Option<(u32, u32, u32, u32
             while matches!(bytes.get(*index), Some(byte) if byte.is_ascii_digit()) {
                 *index += 1;
             }
-            if *index == first {
+            if *index == first || *index - first > MAX_FRACTION_WIDTH {
                 return None;
             }
             // Nine digits is a nanosecond, which is more than the reference
@@ -875,21 +881,22 @@ fn read_number(bytes: &[u8], index: &mut usize, min: usize, max: usize) -> Optio
 /// else falls back to UTC, which is what the reference does when
 /// `TimeZoneInfo.FindSystemTimeZoneById` throws. A named zone therefore resolves
 /// to UTC here; see the module documentation.
-fn zone_offset(zone: &str) -> i32 {
+fn zone_offset(helper: &str, zone: &str) -> Result<i32, Error> {
     let trimmed = zone.trim();
     if trimmed.is_empty() {
-        return 0;
+        return Ok(0);
     }
     if matches!(
         trimmed.to_ascii_uppercase().as_str(),
         "UTC" | "GMT" | "Z" | "ZULU" | "UNIVERSAL" | "ETC/UTC" | "ETC/GMT" | "UTC+0" | "UTC-0"
     ) {
-        return 0;
+        return Ok(0);
     }
-    if let Some(offset) = parse_numeric_zone(trimmed) {
-        return offset;
+    if trimmed.starts_with(['+', '-']) {
+        return parse_numeric_zone(trimmed)
+            .ok_or_else(|| crate::invalid(helper, "a valid numeric date offset"));
     }
-    0
+    Ok(0)
 }
 
 /// Parses a numeric zone such as `+05:30`, `-0800`, or `+9`.
@@ -965,7 +972,7 @@ fn parse_go_duration(value: &str) -> Option<i128> {
             "m" => 60 * 1_000_000_000,
             _ => 3_600 * 1_000_000_000,
         };
-        total += scale_digits(number, fraction_digits, scale)?;
+        total = total.checked_add(scale_digits(number, fraction_digits, scale)?)?;
         rest = &tail[unit.len()..];
     }
     if text.is_empty() {
@@ -1104,13 +1111,16 @@ fn next_chunk(text: &str) -> Option<(Chunk, usize)> {
 }
 
 /// Renders an instant through a layout.
-fn format_layout(layout: &str, instant: &Instant) -> String {
+fn format_layout(layout: &str, instant: &Instant, limit: usize) -> Result<String, Error> {
+    check_fraction_width(layout)?;
     let civil = instant.civil();
-    let mut output = String::with_capacity(layout.len() + 8);
+    let mut output = support::TextBuffer::new(limit);
     let mut rest = layout;
     while !rest.is_empty() {
         if let Some((chunk, length)) = next_chunk(rest) {
-            output.push_str(&render_chunk(chunk, &civil, instant));
+            output
+                .write_str(&render_chunk(chunk, &civil, instant))
+                .map_err(|_| output.error())?;
             rest = &rest[length..];
             continue;
         }
@@ -1118,10 +1128,26 @@ fn format_layout(layout: &str, instant: &Instant) -> String {
             .chars()
             .next()
             .expect("a non-empty remainder has a first character");
-        output.push(character);
+        output.write_char(character).map_err(|_| output.error())?;
         rest = &rest[character.len_utf8()..];
     }
-    output
+    Ok(output.finish())
+}
+
+fn check_fraction_width(layout: &str) -> Result<(), Error> {
+    for run in layout.split('.').skip(1) {
+        if let Some(first @ (b'0' | b'9')) = run.bytes().next()
+            && run
+                .bytes()
+                .take_while(|byte| *byte == first)
+                .take(MAX_FRACTION_WIDTH + 1)
+                .count()
+                > MAX_FRACTION_WIDTH
+        {
+            return Err(crate::limit("date fractional width", MAX_FRACTION_WIDTH));
+        }
+    }
+    Ok(())
 }
 
 /// Renders one layout element.
@@ -1191,10 +1217,25 @@ fn fraction_digits(nanoseconds: u32, digits: u32) -> String {
     let width = usize::try_from(digits).unwrap_or(9);
     let mut text = format!("{nanoseconds:09}");
     text.truncate(width);
-    while text.len() < width {
-        text.insert(0, '0');
+    if text.len() < width {
+        text.push_str(&"0".repeat(width - text.len()));
     }
     text
+}
+
+#[cfg(test)]
+#[test]
+fn parser_layout_utf8_and_clock_range_regression() {
+    assert!(parse_with_layout("2006年01月02日", "2020年01月02日").is_some());
+    assert!(build(i64::MAX, 0, 3600).is_none());
+    assert!(build(0, 1_000_000_000, 0).is_none());
+    assert!(parse("0001-01-01T00:00:00+14:00").is_none());
+    assert!(parse("9999-12-31T23:59:59-14:00").is_none());
+    assert!(parse("2020-01-01T00:00:00+14:01").is_none());
+    assert!(parse_go_duration("170141183460469231731687303715884105727ns1ns").is_none());
+    assert_eq!(fraction_digits(123_456_789, 12), "123456789000");
+    let invalid = parse_date("date", "secret-date").unwrap_err();
+    assert!(!invalid.to_string().contains("secret-date"));
 }
 
 /// Parses a time with a layout, exactly.
@@ -1224,10 +1265,12 @@ fn parse_with_layout(layout: &str, value: &str) -> Option<Instant> {
             .next()
             .expect("a non-empty remainder has a first character");
         rest = &rest[character.len_utf8()..];
-        if reader.byte() != Some(character as u8) || !character.is_ascii() {
+        let mut encoded = [0; 4];
+        let literal = character.encode_utf8(&mut encoded);
+        if !reader.bytes[reader.index..].starts_with(literal.as_bytes()) {
             return None;
         }
-        reader.index += 1;
+        reader.index += literal.len();
     }
     if reader.index != reader.bytes.len() {
         return None;
@@ -1308,8 +1351,11 @@ fn read_chunk(chunk: Chunk, reader: &mut Reader<'_>, fields: &mut Fields) -> Opt
         Chunk::YearDay => fields.year_day = Some(u32::try_from(reader.number(3, 3)?).ok()?),
         Chunk::LongMonth => fields.month = Some(reader.month(MONTHS.iter().map(|m| m.0))?),
         Chunk::ShortMonth => fields.month = Some(reader.month(MONTHS.iter().map(|m| m.1))?),
-        Chunk::Month | Chunk::MonthPadded => {
+        Chunk::Month => {
             fields.month = Some(u32::try_from(reader.number(1, 2)?).ok()?);
+        }
+        Chunk::MonthPadded => {
+            fields.month = Some(u32::try_from(reader.number(2, 2)?).ok()?);
         }
         Chunk::LongWeekday => {
             // A weekday names no part of the instant, so it is read and dropped,
@@ -1319,8 +1365,11 @@ fn read_chunk(chunk: Chunk, reader: &mut Reader<'_>, fields: &mut Fields) -> Opt
         Chunk::ShortWeekday => {
             reader.weekday(WEEKDAYS.iter().map(|day| day.1))?;
         }
-        Chunk::Day | Chunk::DayPadded => {
+        Chunk::Day => {
             fields.day = Some(u32::try_from(reader.number(1, 2)?).ok()?);
+        }
+        Chunk::DayPadded => {
+            fields.day = Some(u32::try_from(reader.number(2, 2)?).ok()?);
         }
         Chunk::DaySpace => {
             if reader.byte() == Some(b' ') {
@@ -1372,7 +1421,9 @@ impl Reader<'_> {
         let mut value: i64 = 0;
         let mut digits = 0;
         while digits < max {
-            let byte = *self.bytes.get(self.index)?;
+            let Some(&byte) = self.bytes.get(self.index) else {
+                break;
+            };
             if !byte.is_ascii_digit() {
                 break;
             }
@@ -1456,6 +1507,9 @@ impl Reader<'_> {
                 if self.byte() == Some(b':') {
                     self.index += 1;
                     minutes = self.number(2, 2)?;
+                }
+                if hours > 14 || minutes > 59 || (hours == 14 && minutes != 0) {
+                    return None;
                 }
                 i32::try_from(sign * (hours * 3_600 + minutes * 60)).ok()
             }
@@ -1707,7 +1761,7 @@ mod tests {
         // number and the same number as a string agree.
         assert_eq!(one("duration", "61"), "1m1s");
         assert_eq!(
-            call("duration", &[Value::Number(61.0)])
+            call("duration", &[Value::Float(61.0)])
                 .expect("ok")
                 .render(),
             "1m1s"
@@ -1715,7 +1769,7 @@ mod tests {
         // `{{ duration "93784" }}` is 26 hours, 3 minutes, and 4 seconds.
         assert_eq!(one("duration", "93784"), "26h3m4s");
         assert_eq!(
-            call("duration", &[Value::Number(93784.0)])
+            call("duration", &[Value::Float(93784.0)])
                 .expect("ok")
                 .render(),
             "26h3m4s"
@@ -1738,7 +1792,7 @@ mod tests {
         // same number as a string reads the same way, because that is how a
         // numeric literal reaches this crate.
         for argument in [
-            Value::Number(10_000_000_000.0),
+            Value::Float(10_000_000_000.0),
             Value::String("10000000000".to_owned()),
         ] {
             assert_eq!(
@@ -1828,59 +1882,25 @@ mod tests {
 
     #[test]
     fn ago_rounds_to_the_nearest_second() {
-        // The reference's AgoUsesGoDurationFormatting: a time 125 seconds ago
-        // renders as two minutes and a few seconds, and the assertion allows
-        // 4 through 6 because the two clocks are read a moment apart.
-        let reference = std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(125))
-            .expect("125 seconds ago is a real time");
-        let elapsed = std::time::SystemTime::now()
-            .duration_since(reference)
-            .expect("the reference time is in the past")
-            .as_secs();
-        let seconds = elapsed as i64;
-        assert!((120..=127).contains(&seconds), "{seconds}");
-        let rendered = one("ago", &round_trip(reference, 0));
-        // 125 seconds is two minutes and about five seconds, and the reference
-        // asserts `^2m[4-6]s$`; the band here is a second wider on each side
-        // because this test reads the clock a moment later than the reference's
-        // did.
-        assert!(rendered.starts_with("2m"), "{rendered}");
-        assert!(rendered.ends_with('s'), "{rendered}");
-        let whole: i64 = rendered[2..rendered.len() - 1]
-            .parse()
-            .expect("a whole number of seconds");
-        assert!((3..=7).contains(&whole), "{rendered}");
-    }
-
-    /// Renders a `SystemTime` the way the reference's round-trip format does.
-    fn round_trip(time: std::time::SystemTime, offset: i32) -> String {
-        let seconds = time
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_secs() as i64
-            + i64::from(offset);
-        let days = seconds.div_euclid(86_400);
-        let rest = seconds.rem_euclid(86_400);
-        let (year, month, day) = super::civil_from_days(days);
-        let sign = if offset < 0 { '-' } else { '+' };
-        let magnitude = offset.unsigned_abs();
-        format!(
-            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.0000000{sign}{:02}:{:02}",
-            rest / 3_600,
-            rest / 60 % 60,
-            rest % 60,
-            magnitude / 3_600,
-            magnitude / 60 % 60,
-        )
+        let context = Context::default().with_utc_timestamp(125, 500_000_000);
+        let result = DISPATCH("ago", &[Value::String("0".into())], &context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.render(), "2m6s");
+        assert!(matches!(
+            call("ago", &[Value::String("0".into())]),
+            Err(Error::MissingClock)
+        ));
     }
 
     #[test]
     fn now_is_the_current_time_in_the_reference_round_trip_spelling() {
-        // `now` reads a clock, so this can only check the shape. A template
-        // that uses it does not render reproducibly, which is why it is the one
-        // helper the crate documents as an exception.
-        let rendered = call("now", &[]).expect("now takes no arguments").render();
+        let context = Context::default().with_utc_timestamp(0, 123_456_700);
+        let rendered = DISPATCH("now", &[], &context).unwrap().unwrap().render();
+        assert_eq!(rendered, "1970-01-01T00:00:00.1234567+00:00");
+        assert!(matches!(call("now", &[]), Err(Error::MissingClock)));
+        let invalid = Context::default().with_utc_timestamp(i64::MAX, 0);
+        assert!(DISPATCH("now", &[], &invalid).unwrap().is_err());
         assert_eq!(
             rendered.len(),
             "2019-06-13T20:39:39.0000000+00:00".len(),
@@ -2200,21 +2220,22 @@ mod tests {
 
     #[test]
     fn a_zone_resolves_to_a_fixed_offset() {
-        assert_eq!(zone_offset("UTC"), 0);
-        assert_eq!(zone_offset("utc"), 0);
-        assert_eq!(zone_offset("Etc/UTC"), 0);
-        assert_eq!(zone_offset("GMT"), 0);
-        assert_eq!(zone_offset("Z"), 0);
-        assert_eq!(zone_offset(""), 0);
+        let zone = |value| zone_offset("dateInZone", value);
+        assert_eq!(zone("UTC"), Ok(0));
+        assert_eq!(zone("utc"), Ok(0));
+        assert_eq!(zone("Etc/UTC"), Ok(0));
+        assert_eq!(zone("GMT"), Ok(0));
+        assert_eq!(zone("Z"), Ok(0));
+        assert_eq!(zone(""), Ok(0));
         // An unknown name falls back to UTC, which is what the reference does
         // when `FindSystemTimeZoneById` throws.
-        assert_eq!(zone_offset("foobar"), 0);
-        assert_eq!(zone_offset("America/New_York"), 0);
+        assert_eq!(zone("foobar"), Ok(0));
+        assert_eq!(zone("America/New_York"), Ok(0));
         // A numeric offset is itself.
-        assert_eq!(zone_offset("+05:30"), 5 * 3_600 + 30 * 60);
-        assert_eq!(zone_offset("-0800"), -(8 * 3_600));
-        assert_eq!(zone_offset("+9"), 9 * 3_600);
-        assert_eq!(zone_offset("+24:00"), 0);
+        assert_eq!(zone("+05:30"), Ok(5 * 3_600 + 30 * 60));
+        assert_eq!(zone("-0800"), Ok(-(8 * 3_600)));
+        assert_eq!(zone("+9"), Ok(9 * 3_600));
+        assert!(zone("+24:00").is_err());
 
         // The conversion is a real one: a time in the evening at UTC is the
         // next morning in a zone east of it.
@@ -2315,9 +2336,7 @@ mod tests {
         ));
         // A number is read as its Go rendering, so `unixEpoch 0` is the epoch.
         assert_eq!(
-            call("unixEpoch", &[Value::Number(0.0)])
-                .expect("ok")
-                .render(),
+            call("unixEpoch", &[Value::Int(0)]).expect("ok").render(),
             "0"
         );
     }

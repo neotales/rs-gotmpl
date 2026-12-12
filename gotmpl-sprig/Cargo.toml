@@ -1,0 +1,24 @@
+[package]
+name = "neotales-gotmpl-sprig"
+description = "Fallible integration bridge between neotales-gotmpl and neotales-sprig"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/neotales/rs-gotmpl"
+authors = ["x0craft"]
+readme = "README.md"
+keywords = ["template", "sprig", "go", "config"]
+categories = ["template-engine", "text-processing"]
+exclude = ["tests/conformance.rs", "tests/sprig_upstream_parity.rs", "tests/fixtures/**"]
+
+[dependencies]
+neotales-gotmpl = { path = "../gotmpl", version = "=0.1.0" }
+neotales-sprig = { path = "../sprig", version = "=0.1.0" }
+
+[dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

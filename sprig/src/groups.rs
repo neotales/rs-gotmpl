@@ -24,6 +24,7 @@ use crate::helper_names;
 /// assert!(!names.contains(&"upper"));
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[non_exhaustive]
 pub enum FunctionGroup {
     /// `now`, `date`, `toDate`, the duration helpers.
     Dates,
@@ -82,7 +83,7 @@ impl FunctionGroup {
     /// [`Self::DataStructures`] is not in this list: it is the union of
     /// [`Self::Lists`] and [`Self::Dicts`] rather than a section of its own, and
     /// iterating it as well would register those helpers twice.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: &'static [Self] = &[
         Self::Dates,
         Self::Strings,
         Self::Numeric,
@@ -244,6 +245,7 @@ const DEFAULTS: &[&str] = &[
     "mustToJson",
     "mustToPrettyJson",
     "mustToRawJson",
+    "required",
     "ternary",
     "toJson",
     "toPrettyJson",
@@ -254,6 +256,7 @@ const REFLECTION: &[&str] = &[
     "deepEqual",
     "kindIs",
     "kindOf",
+    "len",
     "typeIs",
     "typeIsLike",
     "typeOf",
@@ -405,10 +408,8 @@ const URLS: &[&str] = &["urlJoin", "urlParse"];
 /// Go Sprig's `nonhermeticFunctions`, restricted to the helpers this crate
 /// implements, with `ago` added.
 ///
-/// Go's list is the definition of "not guaranteed to give the same result for
-/// the same input". It omits `ago`, which reads the clock in Go and here, so
-/// keeping `ago` in a set advertised as repeatable would be wrong. The
-/// difference from Go's list is exactly that one name and is pinned by a test.
+/// `now` and `ago` use the injected clock, while `env` and `expandenv` use the
+/// injected environment. The other exclusions follow upstream allowlist policy.
 pub const NONHERMETIC: &[&str] = &[
     "ago",
     "date",
@@ -437,7 +438,7 @@ pub const NONHERMETIC: &[&str] = &[
 /// assert!(group_names(FunctionGroup::Crypto).is_empty());
 /// ```
 #[must_use]
-pub fn group_names(group: FunctionGroup) -> &'static [&'static str] {
+pub const fn group_names(group: FunctionGroup) -> &'static [&'static str] {
     match group {
         FunctionGroup::Dates => DATES,
         FunctionGroup::Strings => STRINGS,
@@ -461,11 +462,12 @@ pub fn group_names(group: FunctionGroup) -> &'static [&'static str] {
     }
 }
 
-/// The implemented helpers that give the same answer for the same input.
+/// The Sprig-compatible hermetic allowlist.
 ///
-/// This is [`helper_names`] minus [`NONHERMETIC`]. A caller that renders the same
-/// template from the same values twice, in two processes, on two machines, and
-/// needs the bytes to match, registers this set rather than the whole one.
+/// Excludes the eleven entries in [`NONHERMETIC`], including `now` and `ago`
+/// (explicit clock), `env` and `expandenv` (explicit environment), and seven
+/// date helpers and aliases for upstream allowlist compatibility. Those seven
+/// date helpers do not read the clock.
 ///
 /// ```
 /// use neotales_sprig::hermetic_names;

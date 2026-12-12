@@ -262,25 +262,28 @@ fn a_variable_declared_only_inside_the_loop_is_not_reachable_after_it() {
 /// treating it as the `:=` form would bind something the author did not name.
 #[test]
 fn the_assign_to_existing_scope_form_is_refused_rather_than_guessed() {
-    for source in ["{{ range $k, $v }}{{ end }}", "{{ range $v }}{{ end }}"] {
-        let error = Template::parse(source).expect_err("no expression to range over");
-        assert!(
-            matches!(error, Error::UnsupportedAction(_)),
-            "{source}: {error:?}"
-        );
-    }
+    let error =
+        Template::parse("{{ range $k, $v }}{{ end }}").expect_err("no expression to range over");
+    assert!(matches!(error, Error::UnsupportedAction(_)));
 }
 
-/// The `range` over a non-collection still takes the `else` branch, as before.
 #[test]
-fn a_scalar_ranging_source_takes_the_else_branch() {
+fn a_bound_range_expression_and_numeric_indices_work_with_index() {
+    let root = map(&[("items", Value::List(vec![Value::String("item".into())]))]);
+    assert_eq!(
+        render("{{ $items := .items }}{{ range $items }}{{ . }}{{ end }}|{{ range $i, $v := $items }}{{ index $.items $i }}={{ $v }}{{ end }}", &root).unwrap(),
+        "item|item=item"
+    );
+}
+
+#[test]
+fn a_scalar_ranging_source_is_rejected() {
     let root = map(&[("services", Value::String("not a collection".to_owned()))]);
     let output = render(
         "[{{ range $k, $v := .services }}body{{ else }}empty{{ end }}]",
         &root,
-    )
-    .expect("renders");
-    assert_eq!(output, "[empty]");
+    );
+    assert_eq!(output, Err(Error::InvalidRange));
 }
 
 /// Go 1.24.13 renders `<no value>` for `{{ .env.MODE }}` inside a `range`, and

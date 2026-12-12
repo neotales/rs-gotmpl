@@ -82,7 +82,11 @@ fn renders_every_v1_conformance_fixture() {
                 assert_eq!(actual, expected, "fixture {name}");
             }
             (None, Some(expected), expected_diagnostic, Err(actual)) => {
-                assert_eq!(actual.to_string(), expected, "fixture {name}");
+                let message = match &actual {
+                    neotales_gotmpl::Error::Function { message, .. } => message.clone(),
+                    _ => actual.to_string(),
+                };
+                assert_eq!(message, expected, "fixture {name}");
                 if let Some(expected_diagnostic) = expected_diagnostic {
                     assert_eq!(
                         diagnostic_for_error(&actual),
@@ -128,6 +132,8 @@ fn diagnostic_for_error(error: &neotales_gotmpl::Error) -> &'static str {
         | neotales_gotmpl::Error::RecursiveTemplate(_) => "parse_error",
         neotales_gotmpl::Error::ResourceLimitExceeded => "resource_limit",
         neotales_gotmpl::Error::Cancelled => "cancelled",
+        neotales_gotmpl::Error::InvalidRange => "invalid_range",
+        _ => "unknown_error",
     }
 }
 
@@ -143,7 +149,13 @@ fn fixture_value(value: serde_json::Value) -> Value {
         serde_json::Value::String(value) => Value::String(value),
         serde_json::Value::Bool(value) => Value::Bool(value),
         serde_json::Value::Number(value) => {
-            Value::Number(value.as_f64().expect("a JSON number fits in f64"))
+            if let Some(number) = value.as_i64() {
+                Value::Int(number)
+            } else if let Some(number) = value.as_u64() {
+                Value::Uint(number)
+            } else {
+                Value::Float(value.as_f64().expect("a JSON number fits in f64"))
+            }
         }
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Array(values) => {

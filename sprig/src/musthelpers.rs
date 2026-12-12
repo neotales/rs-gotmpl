@@ -59,6 +59,9 @@ fn dispatch(
     arguments: &[Value],
     context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
+    if name == "mustFromJson" {
+        return Some(crate::encoding::must_from_json(arguments, context));
+    }
     let base = DELEGATES
         .iter()
         .find(|(must, _)| *must == name)
@@ -67,6 +70,7 @@ fn dispatch(
     // knowledge of how any base helper is implemented.
     match crate::call_with(base, arguments, context) {
         Ok(value) => Some(Ok(value)),
+        Err(error @ Error::ResourceLimit { .. }) => Some(Err(error)),
         Err(error) => Some(Err(Error::InvalidArgument {
             helper: (*name).to_owned(),
             message: format!("{error}"),

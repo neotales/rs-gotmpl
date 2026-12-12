@@ -9,6 +9,10 @@
 //! empty where `base "a/b/"` is `b`, and `osExt "a."` is empty where `ext "a."`
 //! is `.`.
 //!
+//! All operations are lexical only: they do not access the filesystem, resolve
+//! symbolic links, or establish containment. Never use them alone to authorize
+//! a filesystem path.
+//!
 //! ```
 //! use neotales_sprig::{Value, call};
 //!
@@ -86,6 +90,12 @@ fn dispatch(
         // form, so a number or a boolean arrives here as the text Go would print.
         crate::arity(name, arguments.len(), 1, Some(1))?;
         let path = crate::support::text(name, &arguments[0])?;
+        if path.chars().any(char::is_control) {
+            return Err(crate::invalid(
+                name,
+                "expects a path without control characters",
+            ));
+        }
         Ok(helper(&path))
     })())
 }
@@ -779,7 +789,7 @@ mod tests {
     fn a_scalar_argument_is_rendered_and_a_collection_is_refused() {
         assert_eq!(render("base", "12"), "12");
         assert_eq!(
-            crate::call("base", &[Value::Number(12.0)]),
+            crate::call("base", &[Value::Int(12)]),
             Ok(Value::String("12".to_owned()))
         );
         assert_eq!(

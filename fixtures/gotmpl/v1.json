@@ -496,12 +496,13 @@
       "output": "api:1;web:1;"
     },
     {
-      "name": "range_scalar_source_takes_else",
+      "name": "range_scalar_source_is_rejected",
       "template": "[{{ range $k, $v := .services }}body{{ else }}empty{{ end }}]",
       "data": {
         "services": "scalar"
       },
-      "output": "[empty]"
+      "error": "range requires a list, map, or null",
+      "diagnostic": "invalid_range"
     },
     {
       "name": "range_compose_service_block",
@@ -551,12 +552,12 @@
       "output": "[1.5]"
     },
     {
-      "name": "number_scientific_threshold_like_go",
+      "name": "million_integer_renders_in_decimal_like_go",
       "template": "[{{ .v }}]",
       "data": {
         "v": 1000000
       },
-      "output": "[1e+06]"
+      "output": "[1000000]"
     },
     {
       "name": "number_below_scientific_threshold_like_go",

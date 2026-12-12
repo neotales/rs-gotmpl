@@ -32,6 +32,7 @@
 //!   and `toString` have to know whether an argument was null.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::support;
 use crate::{Context, Error, Value};
@@ -52,13 +53,20 @@ fn dispatch(
     arguments: &[Value],
     context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
-    // No string helper reads the call site; the parameter is part of the
-    // signature every module shares.
-    let _ = context;
-    call(name, arguments)
+    call_bounded(name, arguments, context.limits())
 }
 
+#[cfg(test)]
 fn call(name: &str, arguments: &[Value]) -> Option<Result<Value, Error>> {
+    call_bounded(name, arguments, &crate::Limits::new())
+}
+
+fn call_bounded(
+    name: &str,
+    arguments: &[Value],
+    limits: &crate::Limits,
+) -> Option<Result<Value, Error>> {
+    let limit = limits.max_bytes;
     let result = match name {
         // One string in, one string out: the reference's `One`.
         "trim" => one_string(name, arguments, |value| {
@@ -88,23 +96,21 @@ fn call(name: &str, arguments: &[Value]) -> Option<Result<Value, Error>> {
         "trimAll" | "trimall" => trim_all(name, arguments),
         "trimPrefix" => trim_prefix(name, arguments),
         "trimSuffix" => trim_suffix(name, arguments),
-        "repeat" => repeat(name, arguments),
+        "repeat" => repeat(name, arguments, limit),
         "substr" => substr(name, arguments),
         "trunc" => trunc(name, arguments),
         "contains" => contains(name, arguments),
         "hasPrefix" => has_prefix(name, arguments),
         "hasSuffix" => has_suffix(name, arguments),
-        "replace" => replace(name, arguments),
-        "split" => split(name, arguments),
-        "splitList" => split_list(name, arguments),
-        "splitn" => split_n(name, arguments),
-        "cat" => Ok(Value::String(cat(arguments))),
-        "indent" => indent(name, arguments),
-        "nindent" => nindent(name, arguments),
+        "replace" => replace(name, arguments, limit),
+        "split" => split(name, arguments, limits.max_items),
+        "splitList" => split_list(name, arguments, limits.max_items),
+        "splitn" => split_n(name, arguments, limits.max_items),
+        "cat" => cat(arguments, limit),
+        "indent" | "nindent" => indent(name, arguments, limit),
         "abbrev" => abbrev(name, arguments),
         "abbrevboth" => abbrev_both(name, arguments),
-        "wrap" => wrap(name, arguments),
-        "wrapWith" => wrap_with(name, arguments),
+        "wrap" | "wrapWith" => wrap(name, arguments, limit),
         "toString" => to_string(name, arguments),
         "plural" => plural(name, arguments),
         "sha1sum" => checksum(name, arguments, sha1_hex),
@@ -135,7 +141,6 @@ pub(super) fn takes_rendered_strings(name: &str) -> bool {
             | "replace"
             | "split"
             | "splitn"
-            | "cat"
             | "indent"
             | "nindent"
             | "swapcase"
@@ -163,6 +168,9 @@ fn one_string(
     transform: impl FnOnce(&str) -> String,
 ) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 1, Some(1))?;
+    if let Some(text) = arguments[0].as_str() {
+        return Ok(Value::String(transform(text)));
+    }
     Ok(Value::String(transform(&arguments[0].render())))
 }
 
@@ -182,10 +190,13 @@ fn is_go_space(character: char) -> bool {
 /// what Go's `strings.Trim` does.
 fn trim_all(name: &str, arguments: &[Value]) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 2, Some(2))?;
-    let cutset: Vec<char> = arguments[0].render().chars().collect();
+    let mut cutset: Vec<char> = arguments[0].render().chars().collect();
+    cutset.sort_unstable();
     let value = arguments[1].render();
     Ok(Value::String(
-        value.trim_matches(|c| cutset.contains(&c)).to_owned(),
+        value
+            .trim_matches(|c| cutset.binary_search(&c).is_ok())
+            .to_owned(),
     ))
 }
 
@@ -217,24 +228,26 @@ fn trim_suffix(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 }
 
 /// Concatenates a string with itself, the reference's `Repeat`.
-fn repeat(name: &str, arguments: &[Value]) -> Result<Value, Error> {
-    /// A result no engine would render, refused rather than allocated.
-    const MAX_BYTES: usize = 1 << 26;
+fn repeat(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 2, Some(2))?;
-    let count = length(name, support::integer(name, &arguments[0])?)?;
-    let value = arguments[1].render();
-    // Go's `strings.Repeat` panics on a negative count and the reference
-    // throws, so both refuse rather than answer. This reports the argument.
-    let total = value
+    let count = support::integer(name, &arguments[0])?;
+    if count < 0 {
+        return Err(crate::invalid(name, "expects a nonnegative count"));
+    }
+    let value = support::bounded_text(&arguments[1], limit)?;
+    if value.is_empty() || count == 0 {
+        return Ok(Value::String(String::new()));
+    }
+    let exceeded = || crate::limit("output bytes", limit);
+    let count = usize::try_from(count).map_err(|_| exceeded())?;
+    if value
         .len()
         .checked_mul(count)
-        .filter(|total| *total <= MAX_BYTES)
-        .ok_or_else(|| crate::invalid(name, "cannot repeat that string that many times"))?;
-    let mut out = String::with_capacity(total);
-    for _ in 0..count {
-        out.push_str(&value);
+        .is_none_or(|size| size > limit.min(isize::MAX as usize))
+    {
+        return Err(exceeded());
     }
-    Ok(Value::String(out))
+    Ok(Value::String(value.repeat(count)))
 }
 
 /// The reference's `Substr`: three arguments, clamped rather than panicking.
@@ -321,12 +334,21 @@ fn has_suffix(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 
 /// Replaces every occurrence of the first argument with the second inside the
 /// third, the reference's `Replace` with an ordinal comparison.
-fn replace(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn replace(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 3, Some(3))?;
-    let from = arguments[0].render();
-    let to = arguments[1].render();
-    let value = arguments[2].render();
-    Ok(Value::String(value.replace(&from, &to)))
+    let from = support::bounded_text(&arguments[0], limit)?;
+    let to = support::bounded_text(&arguments[1], limit)?;
+    let value = support::bounded_text(&arguments[2], limit)?;
+    let mut out = support::TextBuffer::new(limit);
+    let mut copied = 0;
+    for (start, matched) in value.match_indices(from.as_ref()) {
+        out.write_str(&value[copied..start])
+            .and_then(|()| out.write_str(&to))
+            .map_err(|_| out.error())?;
+        copied = start + matched.len();
+    }
+    out.write_str(&value[copied..]).map_err(|_| out.error())?;
+    Ok(Value::String(out.finish()))
 }
 
 /// Shortens to `size` bytes, keeping the front and an ellipsis, the
@@ -385,15 +407,15 @@ fn abbrev_both(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 
 /// Splits into the reference's `_0`, `_1`, ... map, the reference's `Split`
 /// with no limit on the number of pieces.
-fn split(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn split(name: &str, arguments: &[Value], items: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 2, Some(2))?;
     let separator = arguments[0].render();
     let value = arguments[1].render();
-    Ok(indexed_map(go_split(&value, &separator, None)))
+    go_split(&value, &separator, None, items).map(indexed_map)
 }
 
 /// Splits into at most `count` pieces, the reference's `SplitN`.
-fn split_n(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn split_n(name: &str, arguments: &[Value], items: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 3, Some(3))?;
     let separator = arguments[0].render();
     let count = support::integer(name, &arguments[1])?;
@@ -403,17 +425,17 @@ fn split_n(name: &str, arguments: &[Value]) -> Result<Value, Error> {
         return Err(crate::invalid(name, "cannot split that many times"));
     }
     let value = arguments[2].render();
-    let pieces = go_split(&value, &separator, usize::try_from(count).ok());
+    let pieces = go_split(&value, &separator, usize::try_from(count).ok(), items)?;
     Ok(indexed_map(pieces))
 }
 
 /// Splits into a list, the reference's `SplitList`.
-fn split_list(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn split_list(name: &str, arguments: &[Value], items: usize) -> Result<Value, Error> {
     crate::arity(name, arguments.len(), 2, Some(2))?;
     let separator = support::text(name, &arguments[0])?;
     let value = support::text(name, &arguments[1])?;
     Ok(Value::List(
-        go_split(&value, &separator, None)
+        go_split(&value, &separator, None, items)?
             .into_iter()
             .map(Value::String)
             .collect(),
@@ -436,16 +458,30 @@ fn indexed_map(pieces: Vec<String>) -> Value {
 /// `count` of `None` is an unlimited split. Go's rule for an empty separator is
 /// reproduced by [`explode`], because that is what makes `{{ split "" "abc" }}`
 /// three pieces and not one.
-fn go_split(value: &str, separator: &str, count: Option<usize>) -> Vec<String> {
+fn go_split(
+    value: &str,
+    separator: &str,
+    count: Option<usize>,
+    items: usize,
+) -> Result<Vec<String>, Error> {
+    let pieces_limit = items.saturating_sub(1);
+    let excessive = || crate::limit("split result nodes", items);
+    let count = count.unwrap_or(usize::MAX);
     if separator.is_empty() {
-        return explode(value, count.unwrap_or(usize::MAX));
+        let pieces = count.min(value.chars().take(pieces_limit.saturating_add(1)).count());
+        if pieces > pieces_limit {
+            return Err(excessive());
+        }
+        return Ok(explode(value, pieces));
     }
-    match count {
-        // Go returns nothing at all for a limit of zero.
-        Some(0) => Vec::new(),
-        Some(limit) => value.splitn(limit, separator).map(str::to_owned).collect(),
-        None => value.split(separator).map(str::to_owned).collect(),
+    let mut pieces = Vec::new();
+    for part in value.splitn(count, separator) {
+        if pieces.len() == pieces_limit {
+            return Err(excessive());
+        }
+        pieces.push(part.to_owned());
     }
+    Ok(pieces)
 }
 
 /// Splits after every rune, which is Go's `explode`, reached only for an empty
@@ -455,7 +491,7 @@ fn go_split(value: &str, separator: &str, count: Option<usize>) -> Vec<String> {
 /// whole remainder. A count at or above the number of runes means "all of
 /// them", so an empty value splits into nothing.
 fn explode(value: &str, count: usize) -> Vec<String> {
-    let pieces = count.min(value.chars().count());
+    let pieces = count;
     let mut out = Vec::with_capacity(pieces);
     let mut rest = value;
     for index in 0..pieces {
@@ -477,44 +513,46 @@ fn explode(value: &str, count: usize) -> Vec<String> {
 /// arguments and zero of them is the empty string. A null is the one thing it
 /// looks at instead of rendering, which is why `cat` is not a rendered-strings
 /// helper.
-fn cat(arguments: &[Value]) -> String {
-    let mut out = String::new();
-    for argument in arguments
+fn cat(arguments: &[Value], limit: usize) -> Result<Value, Error> {
+    let mut out = support::TextBuffer::new(limit);
+    for (index, argument) in arguments
         .iter()
         .filter(|value| !matches!(value, Value::Null))
+        .enumerate()
     {
-        if !out.is_empty() {
-            out.push(' ');
+        if index != 0 {
+            out.write_char(' ').map_err(|_| out.error())?;
         }
-        out.push_str(&support::any_text(argument));
+        argument.write_rendered(&mut out).map_err(|_| out.error())?;
     }
-    out
+    Ok(Value::String(out.finish()))
 }
 
 /// Prefixes every line with a number of spaces, the reference's `Indent`.
 ///
 /// The split is on a line feed alone, so a carriage return stays at the end of
 /// its line, and an empty value is padded as one empty line.
-fn indent(name: &str, arguments: &[Value]) -> Result<Value, Error> {
+fn indent(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
+    const PAD: &str = "                                                                ";
     crate::arity(name, arguments.len(), 2, Some(2))?;
     let spaces = length(name, support::integer(name, &arguments[0])?)?;
-    let value = arguments[1].render();
-    let pad = " ".repeat(spaces);
-    Ok(Value::String(
-        value
-            .split('\n')
-            .map(|line| format!("{pad}{line}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    ))
-}
-
-/// A newline and then [`indent`], the reference's `NIndent`.
-fn nindent(name: &str, arguments: &[Value]) -> Result<Value, Error> {
-    let Value::String(indented) = indent(name, arguments)? else {
-        unreachable!("indent returns a string or an error");
-    };
-    Ok(Value::String(format!("\n{indented}")))
+    let value = support::bounded_text(&arguments[1], limit)?;
+    let mut out = support::TextBuffer::new(limit);
+    if name == "nindent" {
+        out.write_char('\n').map_err(|_| out.error())?;
+    }
+    for (index, line) in value.split('\n').enumerate() {
+        if index != 0 {
+            out.write_char('\n').map_err(|_| out.error())?;
+        }
+        for _ in 0..spaces / PAD.len() {
+            out.write_str(PAD).map_err(|_| out.error())?;
+        }
+        out.write_str(&PAD[..spaces % PAD.len()])
+            .and_then(|()| out.write_str(line))
+            .map_err(|_| out.error())?;
+    }
+    Ok(Value::String(out.finish()))
 }
 
 /// Greedily wraps at a column, the reference's `Wrap`.
@@ -523,47 +561,36 @@ fn nindent(name: &str, arguments: &[Value]) -> Result<Value, Error> {
 /// a width below one returns the value untouched. The fit test counts the space
 /// that would join the word to the line, so a line is never as wide as the
 /// column once a further word would be added to it.
-fn wrap(name: &str, arguments: &[Value]) -> Result<Value, Error> {
-    crate::arity(name, arguments.len(), 2, Some(2))?;
+fn wrap(name: &str, arguments: &[Value], limit: usize) -> Result<Value, Error> {
+    let arity = if name == "wrapWith" { 3 } else { 2 };
+    crate::arity(name, arguments.len(), arity, Some(arity))?;
     let width = support::integer(name, &arguments[0])?;
-    let value = arguments[1].render();
-    Ok(Value::String(wrap_text(&value, width, "\n")))
-}
-
-/// Wraps with a caller-chosen separator, the reference's `WrapWith`.
-fn wrap_with(name: &str, arguments: &[Value]) -> Result<Value, Error> {
-    crate::arity(name, arguments.len(), 3, Some(3))?;
-    let width = support::integer(name, &arguments[0])?;
-    let separator = arguments[1].render();
-    let value = arguments[2].render();
-    Ok(Value::String(wrap_text(&value, width, &separator)))
-}
-
-/// The line-breaking part of `wrap` and `wrapWith`, the reference's `WrapText`.
-///
-/// The reference measures a line in UTF-16 code units, which is this byte count
-/// for every ASCII line and differs only once a line holds a rune above
-/// `U+07FF`.
-fn wrap_text(value: &str, width: i64, separator: &str) -> String {
+    let value = support::bounded_text(&arguments[arity - 1], limit)?;
     if width < 1 {
-        return value.to_owned();
+        return Ok(Value::String(value.into_owned()));
     }
+    let separator = if arity == 3 {
+        support::bounded_text(&arguments[1], limit)?
+    } else {
+        std::borrow::Cow::Borrowed("\n")
+    };
     let width = usize::try_from(width).unwrap_or(usize::MAX);
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
+    let mut out = support::TextBuffer::new(limit);
+    let mut column = 0usize;
     for word in value.split_whitespace() {
-        if !line.is_empty() && line.len() + word.len() + 1 > width {
-            lines.push(std::mem::take(&mut line));
+        if column != 0 {
+            if column.saturating_add(word.len()).saturating_add(1) > width {
+                out.write_str(&separator).map_err(|_| out.error())?;
+                column = 0;
+            } else {
+                out.write_char(' ').map_err(|_| out.error())?;
+                column += 1;
+            }
         }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
+        out.write_str(word).map_err(|_| out.error())?;
+        column += word.len();
     }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines.join(separator)
+    Ok(Value::String(out.finish()))
 }
 
 /// Renders any value as a string, the reference's `ToString`.
@@ -619,8 +646,7 @@ fn slice_bytes(value: &str, start: usize, end: usize) -> String {
 
 /// Reads a non-negative count or width as a `usize`.
 fn length(name: &str, value: i64) -> Result<usize, Error> {
-    usize::try_from(value)
-        .map_err(|_| crate::invalid(name, format!("cannot use {value} as a length")))
+    usize::try_from(value).map_err(|_| crate::invalid(name, "length out of range"))
 }
 
 /// Upper-cases the first letter of every word and lower-cases the rest, which
@@ -1064,7 +1090,7 @@ mod tests {
     /// A number argument, which is what the engine passes a helper that wants
     /// a typed value.
     fn count(value: f64) -> Value {
-        Value::Number(value)
+        Value::Int(crate::truncated_i64(value).unwrap())
     }
 
     /// Evaluates a helper this module claims.
@@ -1401,6 +1427,7 @@ mod tests {
         // null, which is the one thing it inspects rather than renders.
         assert_eq!(rendered("cat", &[text("a"), text("b")]), "a b");
         assert_eq!(rendered("cat", &[text("a"), Value::Null, text("b")]), "a b");
+        assert_eq!(rendered("cat", &[text(""), text("b")]), " b");
         assert_eq!(rendered("cat", &[count(1.0), Value::Bool(true)]), "1 true");
         // No arguments at all is the empty string, not an error.
         assert_eq!(rendered("cat", &[]), "");
@@ -1731,7 +1758,6 @@ mod tests {
             "replace",
             "split",
             "splitn",
-            "cat",
             "indent",
             "nindent",
             "swapcase",

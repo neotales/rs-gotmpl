@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["adapter", "gotmpl", "sprig"]
+members = ["gotmpl", "sprig", "gotmpl-sprig"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

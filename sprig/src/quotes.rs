@@ -2,10 +2,10 @@
 //!
 //! They are kept apart from the string helpers because they are literal
 //! formatters rather than text operations: `quote` produces a Go source literal
-//! that can be pasted back into a template, and `squote` produces the shell-safe
-//! single-quoted form where a backslash would be literal.
+//! that can be pasted back into a template; `squote` doubles apostrophes in
+//! the style of YAML single quotes, not POSIX shell quotes.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt::Write as _};
 
 use crate::{Context, Error, Value};
 
@@ -200,27 +200,31 @@ const GO_PRINTABLE_RANGES: &[(u32, u32)] = &[
 /// `strconv.Quote` for valid UTF-8 input.
 #[must_use]
 pub fn quote(value: &str) -> String {
-    let mut output = String::with_capacity(value.len() + 2);
-    output.push('"');
+    let mut output = String::new();
+    let _ = write_quote(&mut output, value);
+    output
+}
+
+fn write_quote(output: &mut impl std::fmt::Write, value: &str) -> std::fmt::Result {
+    output.write_char('"')?;
 
     for character in value.chars() {
         match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\u{0007}' => output.push_str("\\a"),
-            '\u{0008}' => output.push_str("\\b"),
-            '\u{000c}' => output.push_str("\\f"),
-            '\u{000a}' => output.push_str("\\n"),
-            '\u{000d}' => output.push_str("\\r"),
-            '\u{0009}' => output.push_str("\\t"),
-            '\u{000b}' => output.push_str("\\v"),
-            character if is_printable(character) => output.push(character),
-            character => append_unicode_escape(&mut output, character as u32),
-        }
+            '"' => output.write_str("\\\""),
+            '\\' => output.write_str("\\\\"),
+            '\u{0007}' => output.write_str("\\a"),
+            '\u{0008}' => output.write_str("\\b"),
+            '\u{000c}' => output.write_str("\\f"),
+            '\u{000a}' => output.write_str("\\n"),
+            '\u{000d}' => output.write_str("\\r"),
+            '\u{0009}' => output.write_str("\\t"),
+            '\u{000b}' => output.write_str("\\v"),
+            character if is_printable(character) => output.write_char(character),
+            character => append_unicode_escape(output, character as u32),
+        }?;
     }
 
-    output.push('"');
-    output
+    output.write_char('"')
 }
 
 fn is_printable(character: char) -> bool {
@@ -238,22 +242,28 @@ fn is_printable(character: char) -> bool {
         .is_ok()
 }
 
-fn append_unicode_escape(output: &mut String, codepoint: u32) {
+fn append_unicode_escape(output: &mut impl std::fmt::Write, codepoint: u32) -> std::fmt::Result {
     if codepoint < 0x20 || codepoint == 0x7f {
-        append_hex_escape(output, "\\x", codepoint, 2);
+        append_hex_escape(output, "\\x", codepoint, 2)
     } else if codepoint <= 0xffff {
-        append_hex_escape(output, "\\u", codepoint, 4);
+        append_hex_escape(output, "\\u", codepoint, 4)
     } else {
-        append_hex_escape(output, "\\U", codepoint, 8);
+        append_hex_escape(output, "\\U", codepoint, 8)
     }
 }
 
-fn append_hex_escape(output: &mut String, prefix: &str, value: u32, digits: u8) {
-    output.push_str(prefix);
+fn append_hex_escape(
+    output: &mut impl std::fmt::Write,
+    prefix: &str,
+    value: u32,
+    digits: u8,
+) -> std::fmt::Result {
+    output.write_str(prefix)?;
     for shift in (0..digits).rev() {
         let nibble = ((value >> (shift * 4)) & 0xf) as u8;
-        output.push(char::from(HEX_DIGITS[usize::from(nibble)]));
+        output.write_char(char::from(HEX_DIGITS[usize::from(nibble)]))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -287,19 +297,25 @@ mod tests {
     }
 }
 
-/// Formats `value` as a single-quoted Go string literal.
-///
-/// A single quote inside the value is doubled rather than backslash-escaped,
-/// because a single-quoted literal has no escape processing at all. That is the
-/// whole point of the form: the result is safe to place inside single quotes in
-/// a shell command or a YAML scalar, where a backslash would be literal.
-///
-/// Unlike [`quote`], which the crate root re-exports, this is reached through
-/// the dispatcher — `neotales_sprig::call("squote", ..)` — and through no other
-/// path. `tests/quotes_from_outside.rs` is the check on that.
+/// Doubles internal apostrophes, as in a single-quoted YAML scalar.
+/// This is not POSIX shell escaping.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn squote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut output = String::new();
+    let _ = write_squote(&mut output, value);
+    output
+}
+
+fn write_squote(output: &mut impl std::fmt::Write, value: &str) -> std::fmt::Result {
+    output.write_char('\'')?;
+    for (index, part) in value.split('\'').enumerate() {
+        if index != 0 {
+            output.write_str("''")?;
+        }
+        output.write_str(part)?;
+    }
+    output.write_char('\'')
 }
 
 /// Dispatches a quotes helper.
@@ -310,10 +326,12 @@ pub(super) const DISPATCH: crate::Dispatch =
 fn dispatch(
     name: &str,
     arguments: &[Value],
-    _context: &Context<'_>,
+    context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
     match name {
-        "quote" | "squote" => Some(Ok(Value::String(quote_all(name, arguments)))),
+        "quote" | "squote" => {
+            Some(quote_bounded(name, arguments, context.limits().max_bytes).map(Value::String))
+        }
         _ => None,
     }
 }
@@ -325,21 +343,33 @@ fn dispatch(
 /// is then dropped too, which is what the reference's `!= "\"\""` filter does: it
 /// filters the *quoted* result, so `{{ nil | quote }}` and `{{ "" | quote }}` are
 /// both empty.
+#[cfg(test)]
 fn quote_all(name: &str, arguments: &[Value]) -> String {
-    arguments
+    quote_bounded(name, arguments, crate::Limits::default().max_bytes).unwrap()
+}
+
+fn quote_bounded(name: &str, arguments: &[Value], limit: usize) -> Result<String, Error> {
+    use crate::support::TextBuffer;
+    let mut out = TextBuffer::new(limit);
+    for value in arguments
         .iter()
         .filter(|value| !matches!(value, Value::Null))
-        .map(|value| {
-            let rendered = value.render();
-            if name == "quote" {
-                quote(&rendered)
-            } else {
-                squote(&rendered)
-            }
-        })
-        .filter(|quoted| quoted != "\"\"" && quoted != "''")
-        .collect::<Vec<_>>()
-        .join(" ")
+    {
+        let text = crate::support::bounded_text(value, limit)?;
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.write_char(' ').map_err(|_| out.error())?;
+        }
+        let result = if name == "quote" {
+            write_quote(&mut out, &text)
+        } else {
+            write_squote(&mut out, &text)
+        };
+        result.map_err(|_| out.error())?;
+    }
+    Ok(out.finish())
 }
 
 /// Reports whether this module's helper wants rendered string arguments.

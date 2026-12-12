@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 use crate::support;
 use crate::{Context, Error, Value};
 
+const MAX_INPUT: usize = 16_384;
+const MAX_COMPARATORS: usize = 256;
+
 /// Dispatches a semantic version helper.
 pub(super) const DISPATCH: crate::Dispatch =
     |name, arguments, context| dispatch(name, arguments, context);
@@ -25,7 +28,19 @@ fn dispatch(
     arguments: &[Value],
     context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
-    let _ = context;
+    if matches!(name, "semver" | "semverCompare" | "semver.Compare")
+        && arguments.iter().any(|value| {
+            let limit = context.limits().max_bytes.min(MAX_INPUT);
+            matches!(value,
+                Value::String(text) | Value::Object { display: text, .. } |
+                Value::Method { helper: text, .. } if text.len() > limit)
+        })
+    {
+        return Some(Err(crate::limit(
+            "SemVer input bytes",
+            context.limits().max_bytes.min(MAX_INPUT),
+        )));
+    }
     let result = match name {
         "semver" => semver(arguments),
         "semverCompare" => semver_compare(arguments),
@@ -64,8 +79,8 @@ pub(super) fn takes_rendered_strings(_name: &str) -> bool {
 fn semver(arguments: &[Value]) -> Result<Value, Error> {
     crate::arity("semver", arguments.len(), 1, Some(1))?;
     let text = support::text("semver", &arguments[0])?;
-    let version = parse_version(&text)
-        .ok_or_else(|| crate::invalid("semver", format!("cannot read {text:?} as a version")))?;
+    let version =
+        parse_version(&text).ok_or_else(|| crate::invalid("semver", "a valid version"))?;
     // The reference returns a `TemplateValue.Object`: a display string, the five
     // members, and the `Compare` method. The display is the canonical version,
     // which is what lets a version be piped into another version's method and
@@ -73,9 +88,9 @@ fn semver(arguments: &[Value]) -> Result<Value, Error> {
     Ok(Value::Object {
         display: canonical(&version),
         members: BTreeMap::from([
-            ("Major".to_owned(), Value::Number(f64::from(version.major))),
-            ("Minor".to_owned(), Value::Number(f64::from(version.minor))),
-            ("Patch".to_owned(), Value::Number(f64::from(version.patch))),
+            ("Major".to_owned(), Value::Int(i64::from(version.major))),
+            ("Minor".to_owned(), Value::Int(i64::from(version.minor))),
+            ("Patch".to_owned(), Value::Int(i64::from(version.patch))),
             (
                 "Prerelease".to_owned(),
                 Value::String(version.prerelease.clone()),
@@ -130,18 +145,10 @@ fn semver_compare_method(arguments: &[Value]) -> Result<Value, Error> {
     // itself the result of `semver`.
     let left = support::any_text(&arguments[0]);
     let right = support::any_text(&arguments[1]);
-    let left = parse_version(&left).ok_or_else(|| {
-        crate::invalid(
-            "semver.Compare",
-            format!("cannot read {left:?} as a version"),
-        )
-    })?;
-    let right = parse_version(&right).ok_or_else(|| {
-        crate::invalid(
-            "semver.Compare",
-            format!("cannot read {right:?} as a version"),
-        )
-    })?;
+    let left =
+        parse_version(&left).ok_or_else(|| crate::invalid("semver.Compare", "a valid version"))?;
+    let right =
+        parse_version(&right).ok_or_else(|| crate::invalid("semver.Compare", "a valid version"))?;
     // The reference's `CompareTo` returns -1, 0, or 1, and the fixture for this
     // method expects `1`, so the ordering is mapped rather than rendered.
     let sign = match left.compare(&right) {
@@ -149,7 +156,7 @@ fn semver_compare_method(arguments: &[Value]) -> Result<Value, Error> {
         Ordering::Equal => 0,
         Ordering::Greater => 1,
     };
-    Ok(Value::Number(f64::from(sign)))
+    Ok(Value::Int(i64::from(sign)))
 }
 
 /// Reports whether a version satisfies a constraint.
@@ -161,18 +168,10 @@ fn semver_compare(arguments: &[Value]) -> Result<Value, Error> {
     crate::arity("semverCompare", arguments.len(), 2, Some(2))?;
     let range = support::text("semverCompare", &arguments[0])?;
     let text = support::text("semverCompare", &arguments[1])?;
-    let constraint = parse_constraint(&range).ok_or_else(|| {
-        crate::invalid(
-            "semverCompare",
-            format!("cannot read {range:?} as a version constraint"),
-        )
-    })?;
-    let version = parse_version(&text).ok_or_else(|| {
-        crate::invalid(
-            "semverCompare",
-            format!("cannot read {text:?} as a version"),
-        )
-    })?;
+    let constraint = parse_constraint(&range)
+        .ok_or_else(|| crate::invalid("semverCompare", "a valid version constraint"))?;
+    let version =
+        parse_version(&text).ok_or_else(|| crate::invalid("semverCompare", "a valid version"))?;
     Ok(Value::Bool(constraint.is_satisfied_by(&version)))
 }
 
@@ -219,20 +218,30 @@ impl Version {
 /// one, so `1.0.0-alpha.1` is below `1.0.0-alpha.beta`. A shorter run of
 /// identifiers is the lower one, so `alpha` is below `alpha.1`.
 fn compare_prerelease(left: &str, right: &str) -> Ordering {
-    let left_parts: Vec<&str> = left.split('.').collect();
-    let right_parts: Vec<&str> = right.split('.').collect();
-    for (left_part, right_part) in left_parts.iter().zip(&right_parts) {
-        let comparison = match (number(left_part), number(right_part)) {
-            (Some(left_number), Some(right_number)) => left_number.cmp(&right_number),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => left_part.cmp(right_part),
+    let mut left_parts = left.split('.');
+    let mut right_parts = right.split('.');
+    loop {
+        let (left_part, right_part) = match (left_parts.next(), right_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(left), Some(right)) => (left, right),
+        };
+        let left_numeric = left_part.bytes().all(|b| b.is_ascii_digit());
+        let right_numeric = right_part.bytes().all(|b| b.is_ascii_digit());
+        let comparison = match (left_numeric, right_numeric) {
+            (true, true) => left_part
+                .len()
+                .cmp(&right_part.len())
+                .then_with(|| left_part.cmp(right_part)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => left_part.cmp(right_part),
         };
         if comparison != Ordering::Equal {
             return comparison;
         }
     }
-    left_parts.len().cmp(&right_parts.len())
 }
 
 /// Reads an identifier as a number, rejecting a leading zero.
@@ -257,7 +266,7 @@ fn number(value: &str) -> Option<i32> {
 /// prerelease identifier that is a number may not have a leading zero while a
 /// build identifier may.
 fn parse_version(value: &str) -> Option<Version> {
-    if value.is_empty() || value.trim() != value {
+    if value.len() > MAX_INPUT || value.is_empty() || value.trim() != value {
         return None;
     }
     // `TryParse` strips one leading `v`, while the reference's `ParseVersion`
@@ -477,56 +486,55 @@ impl Comparator {
 
 /// Parses a constraint, which is `VersionConstraint.TryParse`.
 fn parse_constraint(value: &str) -> Option<Constraint> {
-    if value.trim().is_empty() {
+    if value.len() > MAX_INPUT || value.trim().is_empty() {
         return None;
     }
-    let sets = value
-        .split("||")
-        .map(parse_set)
-        .collect::<Option<Vec<_>>>()?;
+    let mut sets = Vec::new();
+    let mut count = 0;
+    for text in value.split("||") {
+        let set = parse_set(text, MAX_COMPARATORS - count)?;
+        count += set.comparators.len();
+        if count > MAX_COMPARATORS {
+            return None;
+        }
+        sets.push(set);
+    }
     Some(Constraint { sets })
 }
 
 /// Parses one side of a `||`, which is `VersionConstraint.TryParseSet`.
-fn parse_set(value: &str) -> Option<ComparatorSet> {
+fn parse_set(value: &str, remaining: usize) -> Option<ComparatorSet> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
     if let Some(set) = parse_hyphen_range(value) {
-        return Some(set);
+        return (set.comparators.len() <= remaining).then_some(set);
     }
 
     // A comma is a space to the reference, so it separates comparators the same
     // way whitespace does.
-    let text = value.replace(',', " ");
-    let tokens: Vec<&str> = text.split(' ').filter(|token| !token.is_empty()).collect();
+    let mut tokens = value.split([' ', ',']).filter(|token| !token.is_empty());
     let mut comparators: Vec<Comparator> = Vec::new();
-    let mut index = 0;
-    while index < tokens.len() {
+    while let Some(token) = tokens.next() {
         // A bare operator is its own token, and the version is the next one, so
         // the two are rejoined before being parsed. A comparison with nothing
         // after it is not a range.
-        let token = if is_operator(tokens[index]) {
-            let version = tokens.get(index + 1)?;
-            let operator = tokens[index];
-            index += 2;
-            format!("{operator}{version}")
+        let combined;
+        let token = if is_operator(token) {
+            combined = format!("{token}{}", tokens.next()?);
+            &combined
         } else {
-            let token = tokens[index].to_owned();
-            index += 1;
             token
         };
-        comparators.extend(parse_comparator(&token)?);
+        let parsed = parse_comparator(token)?;
+        if parsed.len() > remaining - comparators.len() {
+            return None;
+        }
+        comparators.extend(parsed);
     }
 
-    // A set with no comparators is only meaningful if it was a bare wildcard,
-    // which `parse_comparator` turns into a comparator anyway; anything else
-    // that parsed to nothing was not a range.
-    if comparators.is_empty() && (tokens.len() != 1 || !is_wildcard(tokens[0])) {
-        return None;
-    }
-    Some(ComparatorSet { comparators })
+    (!comparators.is_empty()).then_some(ComparatorSet { comparators })
 }
 
 /// Parses a `1.2.3 - 2.3.4` range, which is `TryParseHyphenRange`.
@@ -724,18 +732,25 @@ fn parse_partial(value: &str) -> Option<Partial> {
     let major = range_number(&identifiers, 0)?;
     let minor = range_number(&identifiers, 1)?;
     let patch = range_number(&identifiers, 2)?;
-    let prerelease = match suffix {
+    let (prerelease, build) = match suffix {
         Some(index) if value.as_bytes()[index] == b'-' => {
-            // The prerelease stops at a `+`, so `1.2.3-beta+build` is a
-            // prerelease of `beta` with build metadata.
             let rest = &value[index + 1..];
-            rest.split('+').next().unwrap_or("")
+            let (pre, build) = rest
+                .split_once('+')
+                .map_or((rest, None), |(p, b)| (p, Some(b)));
+            if pre.is_empty() || build.is_some_and(str::is_empty) {
+                return None;
+            }
+            (pre, build.unwrap_or(""))
         }
-        _ => "",
-    };
-    let build = match suffix {
-        Some(index) if value.as_bytes()[index] == b'+' => &value[index + 1..],
-        _ => "",
+        Some(index) => {
+            let build = &value[index + 1..];
+            if build.is_empty() {
+                return None;
+            }
+            ("", build)
+        }
+        None => ("", ""),
     };
     if !valid_identifiers(prerelease, true) || !valid_identifiers(build, false) {
         return None;
@@ -848,6 +863,22 @@ mod tests {
         takes_rendered_strings,
     };
     use crate::{Context, Error, Value};
+
+    #[test]
+    fn parser_rejects_invalid_partial_suffixes_and_orders_large_numeric_identifiers() {
+        assert!(parse_constraint("1.2.3-alpha+").is_none());
+        assert!(parse_constraint("1.2.3-alpha+bad+build").is_none());
+        assert!(
+            parse_version("1.0.0-999999999999")
+                .unwrap()
+                .compare(&parse_version("1.0.0-1000000000000").unwrap())
+                .is_lt()
+        );
+        assert!(parse_constraint(&vec!["*"; 257].join(" || ")).is_none());
+        assert!(parse_version(&format!("1.0.0-{}", "a".repeat(16_384))).is_none());
+        let error = call("semver", &[Value::String("secret-version".into())]).unwrap_err();
+        assert!(!error.to_string().contains("secret-version"));
+    }
 
     /// Calls the dispatch table the way `lib.rs` does, unwrapping `Some`.
     fn call(name: &str, arguments: &[Value]) -> Result<Value, Error> {
@@ -1168,7 +1199,7 @@ mod tests {
         // refused. `1.0` renders as `1`, which is one component, so it is not
         // a version — the coercion happened, and the parse then said no.
         assert!(matches!(
-            call("semver", &[Value::Number(1.0)]),
+            call("semver", &[Value::Int(1)]),
             Err(Error::InvalidArgument { .. })
         ));
         // A collection has no sensible rendered form, so `support::text`

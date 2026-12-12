@@ -5,7 +5,58 @@
 //! a scalar as a one-element list. Reproducing that looseness in one place is
 //! what keeps each helper's own code about its actual behavior.
 
+use std::borrow::Cow;
+
 use crate::{Error, Value};
+
+/// A single checked text sink for helpers that expand or aggregate text.
+pub(crate) struct TextBuffer {
+    text: String,
+    limit: usize,
+}
+
+impl TextBuffer {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+        }
+    }
+
+    pub(crate) fn finish(self) -> String {
+        self.text
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub(crate) fn error(&self) -> Error {
+        crate::limit("output bytes", self.limit)
+    }
+}
+
+impl std::fmt::Write for TextBuffer {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if value.len() > self.limit.saturating_sub(self.text.len()) {
+            return Err(std::fmt::Error);
+        }
+        self.text.push_str(value);
+        Ok(())
+    }
+}
+
+pub(crate) fn bounded_text(value: &Value, limit: usize) -> Result<Cow<'_, str>, Error> {
+    if let Some(text) = value.as_str() {
+        if text.len() > limit {
+            return Err(crate::limit("text bytes", limit));
+        }
+        return Ok(Cow::Borrowed(text));
+    }
+    let mut out = TextBuffer::new(limit);
+    value.write_rendered(&mut out).map_err(|_| out.error())?;
+    Ok(Cow::Owned(out.finish()))
+}
 
 /// Renders an argument the way Go's `fmt.Sprint` would for a string helper.
 ///
@@ -30,37 +81,44 @@ pub(crate) fn any_text(value: &Value) -> String {
 /// Coerces an argument to a signed integer, following Go's rules.
 pub(crate) fn integer(helper: &str, value: &Value) -> Result<i64, Error> {
     match value {
+        Value::Int(number) => Ok(*number),
+        Value::Uint(number) => {
+            i64::try_from(*number).map_err(|_| crate::invalid(helper, "integer out of range"))
+        }
         // Go's `toInt64` truncates toward zero rather than refusing a value that
         // is not a whole number, so `{{ int 102.9 }}` is `102`. Refusing here
         // would reject a call the reference accepts.
-        #[allow(clippy::cast_possible_truncation)]
-        Value::Number(number) | Value::Float(number) => Ok(*number as i64),
+        Value::Float(number) => crate::truncated_i64(*number).ok_or_else(|| {
+            crate::invalid(
+                helper,
+                "expects a finite number in the signed integer range",
+            )
+        }),
         Value::Bool(flag) => Ok(i64::from(*flag)),
         Value::String(text) => {
             let trimmed = text.trim();
-            trimmed.parse::<i64>().map_err(|_| {
-                crate::invalid(helper, format!("cannot read {trimmed:?} as an integer"))
-            })
+            trimmed
+                .parse::<i64>()
+                .map_err(|_| crate::invalid(helper, "expects an integer"))
         }
-        other => Err(crate::invalid(
-            helper,
-            format!("cannot read {} as an integer", other.render()),
-        )),
+        _ => Err(crate::invalid(helper, "expects an integer")),
     }
 }
 
 /// Coerces an argument to a float, following Go's rules.
 pub(crate) fn float(helper: &str, value: &Value) -> Result<f64, Error> {
     match value {
-        Value::Number(number) | Value::Float(number) => Ok(*number),
+        #[allow(clippy::cast_precision_loss)]
+        Value::Int(number) => Ok(*number as f64),
+        #[allow(clippy::cast_precision_loss)]
+        Value::Uint(number) => Ok(*number as f64),
+        Value::Float(number) => Ok(*number),
         Value::Bool(flag) => Ok(if *flag { 1.0 } else { 0.0 }),
-        Value::String(text) => text.trim().parse::<f64>().map_err(|_| {
-            crate::invalid(helper, format!("cannot read {:?} as a number", text.trim()))
-        }),
-        other => Err(crate::invalid(
-            helper,
-            format!("cannot read {} as a number", other.render()),
-        )),
+        Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| crate::invalid(helper, "expects a number")),
+        _ => Err(crate::invalid(helper, "expects a number")),
     }
 }
 
@@ -76,30 +134,18 @@ pub(crate) fn map<'a>(
 ) -> Result<&'a std::collections::BTreeMap<String, Value>, Error> {
     match value {
         Value::Map(entries) => Ok(entries),
-        other => Err(crate::invalid(
-            helper,
-            format!("expects a map, received {}", other.render()),
-        )),
+        _ => Err(crate::invalid(helper, "expects a map")),
     }
-}
-
-/// Renders a `[]string` the way Go's `strings.Join` and `toStrings` do.
-pub(crate) fn join_strings(values: &[Value], separator: &str) -> String {
-    values
-        .iter()
-        .map(Value::render)
-        .collect::<Vec<_>>()
-        .join(separator)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{float, integer, join_strings, list, text};
+    use super::{float, integer, list, text};
     use crate::Value;
 
     #[test]
     fn an_integer_is_read_from_a_number_a_bool_or_a_numeric_string() {
-        assert_eq!(integer("x", &Value::Number(42.0)), Ok(42));
+        assert_eq!(integer("x", &Value::Int(42)), Ok(42));
         assert_eq!(integer("x", &Value::Float(42.9)), Ok(42));
         assert_eq!(integer("x", &Value::Bool(true)), Ok(1));
         assert_eq!(integer("x", &Value::String(" 42 ".to_owned())), Ok(42));
@@ -124,19 +170,12 @@ mod tests {
             text("x", &Value::String("a".to_owned())),
             Ok("a".to_owned())
         );
-        assert_eq!(text("x", &Value::Number(1.0)), Ok("1".to_owned()));
+        assert_eq!(text("x", &Value::Int(1)), Ok("1".to_owned()));
     }
 
     #[test]
     fn a_scalar_is_a_one_element_list() {
         assert_eq!(list(&Value::String("a".to_owned())).len(), 1);
         assert_eq!(list(&Value::List(vec![Value::Null])).len(), 1);
-    }
-
-    #[test]
-    fn strings_join_with_the_given_separator() {
-        let values = vec![Value::String("a".to_owned()), Value::String("b".to_owned())];
-        assert_eq!(join_strings(&values, "/"), "a/b");
-        assert_eq!(join_strings(&values, " "), "a b");
     }
 }

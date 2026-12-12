@@ -217,34 +217,35 @@ fn merge(name: &str, arguments: &[Value], overwrite: bool) -> Result<Value, Erro
     arity(name, arguments.len(), 1, None)?;
     let mut destination = support::map(name, &arguments[0])?.clone();
     for source in &arguments[1..] {
-        destination = merge_into(&destination, support::map(name, source)?, overwrite);
+        merge_into(&mut destination, support::map(name, source)?, overwrite);
     }
     Ok(Value::Map(destination))
 }
 
-/// Returns a deep copy of the maps in `merge` and `mergeOverwrite`.
+/// Merges into the one owned destination. Public dispatch bounds the total
+/// input nodes, bytes, and depth before cloning or descending here.
 ///
 /// A key held by two maps is merged again rather than replaced, which is what
 /// makes the merge deep. Otherwise the source fills in only what the destination
 /// lacks, or overwrites it when `overwrite` is set, and neither argument is
 /// modified.
 fn merge_into(
-    destination: &BTreeMap<String, Value>,
+    destination: &mut BTreeMap<String, Value>,
     source: &BTreeMap<String, Value>,
     overwrite: bool,
-) -> BTreeMap<String, Value> {
-    let mut merged = destination.clone();
+) {
     for (key, value) in source {
-        if let (Some(Value::Map(existing)), Value::Map(incoming)) = (merged.get(key), value) {
-            let nested = merge_into(existing, incoming, overwrite);
-            merged.insert(key.clone(), Value::Map(nested));
-            continue;
-        }
-        if overwrite || !merged.contains_key(key) {
-            merged.insert(key.clone(), value.clone());
+        match destination.get_mut(key) {
+            Some(Value::Map(existing)) if let Value::Map(incoming) = value => {
+                merge_into(existing, incoming, overwrite);
+            }
+            Some(existing) if overwrite => *existing = value.clone(),
+            Some(_) => {}
+            None => {
+                destination.insert(key.clone(), value.clone());
+            }
         }
     }
-    merged
 }
 
 /// Returns a copy of a value that shares no structure with the original.
@@ -254,21 +255,7 @@ fn merge_into(
 /// nested map can be written through to change the original — cannot arise.
 fn deep_copy(arguments: &[Value]) -> Result<Value, Error> {
     arity("deepCopy", arguments.len(), 1, Some(1))?;
-    Ok(copy_value(&arguments[0]))
-}
-
-/// Copies a value, rebuilding every list and map beneath it.
-fn copy_value(value: &Value) -> Value {
-    match value {
-        Value::List(values) => Value::List(values.iter().map(copy_value).collect()),
-        Value::Map(entries) => Value::Map(
-            entries
-                .iter()
-                .map(|(key, value)| (key.clone(), copy_value(value)))
-                .collect(),
-        ),
-        scalar => scalar.clone(),
-    }
+    Ok(arguments[0].clone())
 }
 
 /// Reports whether two values are structurally equal.
@@ -359,7 +346,7 @@ mod tests {
     }
 
     fn number(value: f64) -> Value {
-        Value::Number(value)
+        Value::Int(crate::truncated_i64(value).unwrap())
     }
 
     #[test]

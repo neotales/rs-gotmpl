@@ -90,12 +90,12 @@ fn fixture_root() -> BTreeMap<String, Value> {
             "values".to_owned(),
             Value::Map(BTreeMap::from([
                 ("name".to_owned(), Value::String("fixture".to_owned())),
-                ("port".to_owned(), Value::Number(8080.0)),
-                ("replicas".to_owned(), Value::Number(3.0)),
+                ("port".to_owned(), Value::Int(8080)),
+                ("replicas".to_owned(), Value::Int(3)),
             ])),
         ),
         ("name".to_owned(), Value::String("fixture".to_owned())),
-        ("port".to_owned(), Value::Number(8080.0)),
+        ("port".to_owned(), Value::Int(8080)),
         ("value".to_owned(), Value::String("neo-env".to_owned())),
         (
             "items".to_owned(),
@@ -228,6 +228,7 @@ fn every_upstream_parity_case_renders_exactly() {
             // satisfied by producing exactly that error. Without this the two
             // cases would report as failures while the helper was in fact
             // refusing the call the way the reference does.
+            Err(neotales_gotmpl::Error::Function { message, .. }) if message == case.expected => {}
             Err(error) if error.to_string() == case.expected => {}
             Err(error) => failures.push(format!(
                 "{:?}\n     expected {:?}\n     error     {error}\n     helpers   {:?}",

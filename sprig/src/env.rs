@@ -55,9 +55,11 @@ pub(super) fn takes_rendered_strings(_name: &str) -> bool {
 fn environment_value(arguments: &[Value], context: Context<'_>) -> Result<Value, Error> {
     crate::arity("env", arguments.len(), 1, Some(1))?;
     let name = support::text("env", &arguments[0])?;
-    Ok(Value::String(
-        context.lookup(&name).unwrap_or("").to_owned(),
-    ))
+    let value = context.lookup(&name).unwrap_or("");
+    if value.len() > context.limits().max_bytes {
+        return Err(crate::limit("output bytes", context.limits().max_bytes));
+    }
+    Ok(Value::String(value.to_owned()))
 }
 
 /// Substitutes `$NAME` and `${NAME}` references from the template's environment.
@@ -67,8 +69,19 @@ fn environment_value(arguments: &[Value], context: Context<'_>) -> Result<Value,
 /// where a reference is dropped rather than substituted.
 fn expand_environment(arguments: &[Value], context: Context<'_>) -> Result<Value, Error> {
     crate::arity("expandenv", arguments.len(), 1, Some(1))?;
-    let value = support::text("expandenv", &arguments[0])?;
-    Ok(Value::String(expand(&value, |name| context.lookup(name))))
+    if matches!(arguments[0], Value::Map(_) | Value::List(_)) {
+        return Err(crate::invalid(
+            "expandenv",
+            "expects a string, number, or boolean argument",
+        ));
+    }
+    let limits = context.limits();
+    let value = support::bounded_text(&arguments[0], limits.max_bytes.min(limits.max_work))?;
+    Ok(Value::String(expand_bounded(
+        &value,
+        |name| context.lookup(name),
+        context.limits().max_bytes,
+    )?))
 }
 
 /// Expands environment references the way the reference's `ExpandGoEnvironment` does.
@@ -86,63 +99,81 @@ fn expand_environment(arguments: &[Value], context: Context<'_>) -> Result<Value
 /// braces: `${MISSING-suffix}` is the name `MISSING-suffix`, which is unset, and
 /// therefore renders as nothing. Go's `${NAME:-default}` form is not implemented
 /// here either, because the reference does not implement it.
+#[cfg(test)]
 fn expand<'a>(value: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> String {
-    // The scan is over characters rather than bytes so that an index is a
-    // character position, which is what every step below compares against.
-    let characters: Vec<char> = value.chars().collect();
-    let mut output = String::with_capacity(value.len());
-    let mut index = 0;
-    while index < characters.len() {
-        if characters[index] != '$' || index + 1 == characters.len() {
-            output.push(characters[index]);
-            index += 1;
-            continue;
-        }
+    expand_bounded(value, lookup, usize::MAX).expect("unbounded test expansion")
+}
 
-        let next = index + 1;
-        if characters[next] == '{' {
-            let Some(position) = characters[next + 1..].iter().position(|c| *c == '}') else {
-                // No closing brace: the reference drops the `${` and carries on
-                // after the brace.
-                index = next + 1;
+fn expand_bounded<'a>(
+    value: &str,
+    lookup: impl Fn(&str) -> Option<&'a str>,
+    limit: usize,
+) -> Result<String, Error> {
+    if value.len() > limit {
+        return Err(Error::ResourceLimit {
+            resource: "input bytes",
+            limit,
+        });
+    }
+    let mut output = String::new();
+    let mut rest = value;
+    let mut no_more_closing_braces = false;
+    while let Some((literal, tail)) = rest.split_once('$') {
+        push_bounded(&mut output, literal, limit)?;
+        if let Some(braced) = tail.strip_prefix('{') {
+            let reference = if no_more_closing_braces {
+                None
+            } else {
+                braced.split_once('}')
+            };
+            let Some((name, suffix)) = reference else {
+                no_more_closing_braces = true;
+                rest = braced;
                 continue;
             };
-            let end = next + 1 + position;
-            if end != next + 1 {
-                let name: String = characters[next + 1..end].iter().collect();
-                if let Some(found) = lookup(&name) {
-                    output.push_str(found);
-                }
+            if !name.is_empty()
+                && let Some(found) = lookup(name)
+            {
+                push_bounded(&mut output, found, limit)?;
             }
-            index = end + 1;
+            rest = suffix;
             continue;
         }
-
-        if is_special(characters[next]) {
-            let name = characters[next].to_string();
-            if let Some(found) = lookup(&name) {
-                output.push_str(found);
-            }
-            index = next + 1;
-            continue;
+        let end = if tail
+            .as_bytes()
+            .first()
+            .is_some_and(|c| is_special(char::from(*c)))
+        {
+            1
+        } else {
+            tail.bytes()
+                .take_while(|c| is_name_character(char::from(*c)))
+                .count()
+        };
+        if end == 0 {
+            push_bounded(&mut output, "$", limit)?;
+        } else if let Some(found) = lookup(&tail[..end]) {
+            push_bounded(&mut output, found, limit)?;
         }
-
-        let mut end = next;
-        while end < characters.len() && is_name_character(characters[end]) {
-            end += 1;
-        }
-        if end == next {
-            output.push('$');
-            index += 1;
-            continue;
-        }
-        let name: String = characters[next..end].iter().collect();
-        if let Some(found) = lookup(&name) {
-            output.push_str(found);
-        }
-        index = end;
+        rest = &tail[end..];
     }
-    output
+    push_bounded(&mut output, rest, limit)?;
+    Ok(output)
+}
+
+fn push_bounded(output: &mut String, value: &str, limit: usize) -> Result<(), Error> {
+    if output
+        .len()
+        .checked_add(value.len())
+        .is_none_or(|size| size > limit)
+    {
+        return Err(Error::ResourceLimit {
+            resource: "output bytes",
+            limit,
+        });
+    }
+    output.push_str(value);
+    Ok(())
 }
 
 /// Reports whether a `$` is followed by a single-character name.
@@ -334,7 +365,7 @@ mod tests {
         // the name "42" and finds nothing.
         let context = context();
         assert_eq!(
-            call("env", &[Value::Number(42.0)], context).expect("ok"),
+            call("env", &[Value::Int(42)], context).expect("ok"),
             Value::String(String::new())
         );
         assert!(matches!(

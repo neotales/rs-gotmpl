@@ -4,12 +4,17 @@
     "Each entry needs a reason: an undocumented addition is indistinguishable from",
     "a mistake, and a helper that exists only in one implementation would make a",
     "template written against the reference fail elsewhere.",
-    "The single entry is not a template helper: it is the name a Value::Method",
-    "carries so an engine can dispatch `{{ (semver \"1.3.3\").Compare }}` through",
-    "its function map. The reference implements the same method; it simply never",
-    "has to name it, because its engine holds the delegate."
+    "Some entries are reference conveniences; semver.Compare is method dispatch."
   ],
   "additions": [
+    {
+      "name": "len",
+      "reason": "A standalone convenience for byte length and collection size; returns zero for scalars without a length."
+    },
+    {
+      "name": "required",
+      "reason": "A one-argument synonym for fail, not Helm's required."
+    },
     {
       "name": "semver.Compare",
       "reason": "The method a semver object carries. Reached through Value::Method, never written as a helper name in a template, and it must be registered by name for that form to render."

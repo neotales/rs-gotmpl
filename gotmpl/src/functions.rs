@@ -12,16 +12,15 @@ use crate::{Error, Value};
 /// appended as the last argument, and returns the value the expression
 /// produces. It must be `Fn` rather than `FnMut` because one parsed template can
 /// be rendered concurrently, and `Send + Sync` for the same reason.
+/// Callbacks are trusted: they must limit their own CPU time, allocations, and
+/// side effects. Engine cancellation cannot interrupt a callback in progress.
 pub type Function = Arc<dyn Fn(&[Value]) -> Result<Value, Error> + Send + Sync + 'static>;
 
 /// The functions a template may call, supplied by the caller.
 ///
-/// The engine has no built-in helper library. `len` and `index` are part of Go's
-/// template language and stay in the engine; everything else — a locale-aware
-/// formatter, a Sprig helper set, one project's own filter — is registered here
-/// by the caller. That direction is deliberate and matches Go, where
-/// `text/template` knows nothing about Sprig and Sprig is loaded into a
-/// `template.FuncMap` by whoever wants it.
+/// The engine provides Go's core length, indexing, comparison and logical
+/// built-ins. Registered names take precedence over them, so overriding `and`
+/// or `or` replaces the lazy built-in with an ordinary eager callback.
 ///
 /// There are three ways in, and none of them names a helper library:
 ///
@@ -41,10 +40,7 @@ pub type Function = Arc<dyn Fn(&[Value]) -> Result<Value, Error> + Send + Sync +
 /// let mut functions = FuncMap::new();
 /// functions.register("shout", |arguments: &[Value]| {
 ///     let Some(text) = arguments.first().and_then(Value::as_str) else {
-///         return Err(neotales_gotmpl::Error::Function {
-///             name: "shout".to_owned(),
-///             message: "shout needs a string".to_owned(),
-///         });
+///         return Err(neotales_gotmpl::Error::function("shout", "shout needs a string"));
 ///     };
 ///     Ok(Value::String(text.to_uppercase()))
 /// });

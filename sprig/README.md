@@ -1,14 +1,14 @@
 # neotales-sprig
 
-Deterministic, side-effect-free Sprig-compatible helpers for template engines.
-
-By [x0craft](https://github.com/x0craft).
+Call Sprig-compatible helpers directly on typed Rust values.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-gotmpl)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the first version exists. -->
+[![Crates.io](https://img.shields.io/crates/v/neotales-sprig)](https://crates.io/crates/neotales-sprig)
+[![Documentation](https://docs.rs/neotales-sprig/badge.svg)](https://docs.rs/neotales-sprig)
+[![CI](https://github.com/neotales/rs-gotmpl/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-gotmpl/actions/workflows/ci.yml)
 
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-sprig
@@ -16,131 +16,72 @@ cargo add neotales-sprig
 
 ## What you can do 🔧
 
-**Call a helper directly.** `call` takes the helper name and typed arguments and returns a
-`Value`. Strings, numbers, lists and maps are handled without going through a template.
+**Compose typed helpers.** `call` takes a helper name and a slice of `Value`.
+Lists and dictionaries stay typed until you render them.
 
 ```rust
 use neotales_sprig::{Value, call};
 
-let value = call("upper", &[Value::String("acme".to_owned())])?;
-assert_eq!(value.render(), "ACME");
+assert_eq!(call("upper", &[Value::String("acme".into())])?.render(), "ACME");
+
+let list = call("list", &[Value::Int(2), Value::Int(3)])?;
+assert_eq!(call("join", &[Value::String("-".into()), list])?.render(), "2-3");
+
+let settings = call("dict", &[Value::String("replicas".into()), Value::Int(3)])?;
+assert_eq!(call("get", &[settings, Value::String("replicas".into())])?, Value::Int(3));
 # Ok::<(), neotales_sprig::Error>(())
 ```
 
-**Work with a list or a dictionary.** The list helpers take and return lists, and the
-dictionary helpers take and return maps, so they compose without a template.
+**Supply a fallback.** `default` requires a fallback, takes an optional value
+and ignores later arguments. Null, false, numeric zeros and empty strings,
+lists and maps are falsy. The non-empty string `"false"` is truthy.
 
 ```rust
 use neotales_sprig::{Value, call};
 
-let list = call("list", &[Value::String("a".to_owned()), Value::String("b".to_owned())])?;
-assert_eq!(list.render(), "[a b]");
-let joined = call("join", &[Value::String("-".to_owned()), list])?;
-assert_eq!(joined.render(), "a-b");
-
-let dictionary = call("dict", &[Value::String("b".to_owned()), Value::Number(2.0)])?;
-assert_eq!(dictionary.render(), "map[b:2]");
-let keys = call("keys", &[dictionary])?;
-assert_eq!(keys.render(), "[b]");
+let fallback = Value::String("local".into());
+assert_eq!(call("default", std::slice::from_ref(&fallback))?, fallback);
+assert_eq!(call("default", &[fallback.clone(), Value::Int(0)])?, fallback);
+assert_eq!(call("default", &[fallback, Value::String("false".into())])?.render(), "false");
 # Ok::<(), neotales_sprig::Error>(())
 ```
 
-**Get a predictable `default`.** The helper has fixed arity two, taking a fallback and a
-value. `false`, empty strings, empty lists and empty maps are empty; anything else is
-returned unchanged. The variadic upstream form is not implemented.
-
-```rust
-use neotales_sprig::{Value, call};
-
-let fallback = Value::String("local".to_owned());
-let unset = Value::String(String::new());
-assert_eq!(call("default", &[fallback.clone(), unset])?.render(), "local");
-assert_eq!(
-    call("default", &[fallback, Value::String("set".to_owned())])?.render(),
-    "set"
-);
-# Ok::<(), neotales_sprig::Error>(())
-```
-
-**Take one group of helpers.** `group_names` lists the names in one section of the set,
-grouped the way Go Sprig's `genericMap` groups them. A group Go has and this crate does not
-— the crypto, random and network ones — is empty rather than a stub.
-
-```rust
-use neotales_sprig::{FunctionGroup, group_names};
-
-assert!(group_names(FunctionGroup::Strings).contains(&"upper"));
-assert!(group_names(FunctionGroup::Defaults).contains(&"default"));
-assert!(group_names(FunctionGroup::Crypto).is_empty());
-```
-
-**Load the helpers into a template engine.** An engine loads a helper set by naming
-it once and dispatching on the name through `call`, so the loading step is the engine's
-own API. Here it is `neotales-gotmpl`, which takes a group name of your choosing, the
-names `group_names` returns, and one closure that converts the values and calls in.
-
-The conversion is the same for every group, so it is written once: `adapter::call` in
-`adapter/src/lib.rs` of this repository is a `match` on the nine value variants each way,
-and it is what these samples compile against. It cannot live in either library, because
-holding it would make one depend on the other.
+**Inject the environment and UTC clock.** No helper reads the host clock or
+environment. Without a snapshot, `now` and `ago` return `Error::MissingClock`.
 
 ```rust
 use std::collections::BTreeMap;
+use neotales_sprig::{Context, Error, Value, call, call_with};
 
-use neotales_gotmpl::{FuncMap, Template};
-use neotales_sprig::{FunctionGroup, group_names, hermetic_names};
-
-// One group, under a name the caller chooses.
-let mut functions = FuncMap::new();
-functions.register_group("strings", group_names(FunctionGroup::Strings), adapter::call)?;
-
-let values = BTreeMap::from([("name".to_owned(), "acme".to_owned())]);
-let strings = Template::parse("{{ .name | upper }}")?.with_funcs(functions.clone());
-assert_eq!(strings.render(&values)?, "ACME");
-
-// The hermetic set: everything whose answer depends on nothing but its
-// arguments. `now` and `ago` read the clock and are not in it.
-let mut hermetic = FuncMap::new();
-hermetic.register_group("hermetic", &hermetic_names(), adapter::call)?;
-assert!(!hermetic.contains("now"));
-let repeated = Template::parse("{{ .name | upper }}")?.with_funcs(hermetic);
-assert_eq!(repeated.render(&values)?, "ACME");
-
-// A second group adds to the same map without replacing the first, and the map
-// reports what each group put there.
-functions.register_group("defaults", group_names(FunctionGroup::Defaults), adapter::call)?;
-let loaded: Vec<&str> = functions
-    .group("defaults")
-    .expect("the group was recorded")
-    .iter()
-    .map(String::as_str)
-    .collect();
-assert!(loaded.contains(&"default"));
-
-let defaults = BTreeMap::from([
-    ("name".to_owned(), "acme".to_owned()),
-    ("empty".to_owned(), String::new()),
-]);
-let both =
-    Template::parse("{{ .name | upper }}-{{ default \"fallback\" .empty }}")?.with_funcs(functions);
-assert_eq!(both.render(&defaults)?, "ACME-fallback");
-# Ok::<(), neotales_gotmpl::Error>(())
+let env = BTreeMap::from([("REGION".into(), "local".into())]);
+let context = Context::with_environment(&env).with_utc_timestamp(60, 0);
+let expanded = call_with("expandenv", &[Value::String("region=$REGION".into())], &context)?;
+assert_eq!(expanded.render(), "region=local");
+assert_eq!(call_with("now", &[], &context)?.render(), "1970-01-01T00:01:00.0000000+00:00");
+let epoch = Value::String("1970-01-01T00:00:00Z".into());
+assert_eq!(call_with("ago", &[epoch], &context)?.render(), "1m0s");
+assert_eq!(call("now", &[]), Err(Error::MissingClock));
+# Ok::<(), Error>(())
 ```
 
-`group_names`, `hermetic_names` and `helper_names` are plain name lists, so a group, the
-repeatable subset, and the whole set are all one `register_group` or `register_names` call
-away. A group Go has and this crate does not — the crypto, random and network ones — is
-empty rather than a stub, so nothing registers a name `call` would refuse.
+**Choose your helpers.** `group_names` lists one group. `hermetic_names`
+excludes 11 registered names: four helpers needing context and seven date
+names kept out to match the reference's hermetic inventory.
 
-**Keep the environment out of it.** `env` and `expandenv` read the environment map on the
-`Context` passed to `call_with`, and `call` passes none, so through this loading step they
-answer with the empty string. A template that needs a value from the environment should
-find it in the values map (`.env.NAME`) rather than read the host. That is the guarantee
-that matters: no helper reads the process environment, opens a file, a socket or a
-process. `now` and `ago` read the clock and are the only two that are not a pure function
-of their arguments, which is why `hermetic_names` leaves them out.
+```rust
+use neotales_sprig::{FunctionGroup, group_names, helper_names, hermetic_names};
 
+assert!(group_names(FunctionGroup::Strings).contains(&"upper"));
+assert!(!hermetic_names().contains(&"now"));
+assert_eq!(helper_names().len() - hermetic_names().len(), 11);
+```
 
-## Licence 📜
+Use [neotales-gotmpl-sprig](https://github.com/neotales/rs-gotmpl/tree/dev/gotmpl-sprig)
+to register these helpers in Go-style templates. This crate implements a Sprig
+subset: `regexReplaceAll` takes pattern, **replacement**, subject, rather than
+Masterminds Sprig's pattern, subject, replacement. `len` is a local reflection
+helper and `required` is a one-argument alias for `fail`.
 
-[MIT](../LICENSE.md)
+## Licence
+
+[MIT](https://github.com/neotales/rs-gotmpl/blob/dev/LICENSE.md)

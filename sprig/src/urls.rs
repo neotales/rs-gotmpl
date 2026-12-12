@@ -1,9 +1,9 @@
 //! The URL helpers.
 //!
 //! `urlParse` splits a URL into the fields `urlJoin` reassembles, and both work
-//! on the same key set. The reference builds the split with `System.Uri` and
-//! reassembles it by hand, so the two are inverse for every URL the reference
-//! can parse: what `urlParse` percent-decodes in the path, `urlJoin` puts back.
+//! on the same key set. These are lexical transformations, not URL validation,
+//! host authorization, DNS resolution, or a security boundary. Joining does not
+//! preserve every original spelling and must not be used to approve destinations.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -21,10 +21,9 @@ fn dispatch(
     arguments: &[Value],
     context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
-    let _ = context;
     let result = match name {
         "urlParse" => parse(arguments),
-        "urlJoin" => join(arguments),
+        "urlJoin" => join_bounded(arguments, context.limits().max_bytes),
         _ => return None,
     };
     Some(result)
@@ -55,7 +54,19 @@ pub(super) fn takes_rendered_strings(_name: &str) -> bool {
 fn parse(arguments: &[Value]) -> Result<Value, Error> {
     crate::arity("urlParse", arguments.len(), 1, Some(1))?;
     let value = support::text("urlParse", &arguments[0])?;
+    if value.chars().any(char::is_control) || !valid_authority(&value) {
+        return Err(crate::invalid(
+            "urlParse",
+            "a URL without control characters or malformed port",
+        ));
+    }
     let parts = split(&value);
+    if parts.path.chars().any(char::is_control) {
+        return Err(crate::invalid(
+            "urlParse",
+            "a URL without decoded path controls",
+        ));
+    }
     Ok(Value::Map(BTreeMap::from([
         ("scheme".to_owned(), Value::String(parts.scheme)),
         ("host".to_owned(), Value::String(parts.host)),
@@ -68,6 +79,48 @@ fn parse(arguments: &[Value]) -> Result<Value, Error> {
     ])))
 }
 
+fn valid_authority(value: &str) -> bool {
+    let after_scheme = scheme_length(value).map_or(value, |scheme| &value[scheme + 1..]);
+    let Some(rest) = after_scheme.strip_prefix("//") else {
+        return true;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    valid_host_port(host)
+}
+
+fn valid_host_port(host: &str) -> bool {
+    if host.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let port = if let Some(rest) = host.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        if end == 0 || rest[..end].contains('[') {
+            return false;
+        }
+        let suffix = &rest[end + 1..];
+        if suffix.is_empty() {
+            return true;
+        }
+        let Some(port) = suffix.strip_prefix(':') else {
+            return false;
+        };
+        port
+    } else if host.contains(['[', ']']) {
+        return false;
+    } else if let Some((name, port)) = host.split_once(':') {
+        if name.is_empty() {
+            return false;
+        }
+        port
+    } else {
+        return true;
+    };
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
 /// Rebuilds a URL from the map `urlParse` produced.
 ///
 /// This is the reference's `UrlJoin`, which reads the same eight keys through
@@ -75,56 +128,70 @@ fn parse(arguments: &[Value]) -> Result<Value, Error> {
 /// opaque URL wins over the authority: with both an `opaque` and a `host` set,
 /// the result is `scheme:opaque` and the host is dropped, which the reference's
 /// `UrlOpaqueValuesMatchUpstream` asserts.
+#[cfg(test)]
 fn join(arguments: &[Value]) -> Result<Value, Error> {
-    crate::arity("urlJoin", arguments.len(), 1, Some(1))?;
-    let values = support::map("urlJoin", &arguments[0])?;
-    let scheme = text_of(values, "scheme");
-    let opaque = text_of(values, "opaque");
-    let host = text_of(values, "host");
-    let userinfo = text_of(values, "userinfo");
-    let path = text_of(values, "path");
-    let query = text_of(values, "query");
-    let fragment = text_of(values, "fragment");
-    let prefix = if scheme.is_empty() {
-        String::new()
-    } else if opaque.is_empty() {
-        format!("{scheme}://")
-    } else {
-        format!("{scheme}:")
-    };
-    let authority = if !opaque.is_empty() || userinfo.is_empty() {
-        String::new()
-    } else {
-        format!("{userinfo}@")
-    };
-    let resource = if opaque.is_empty() {
-        format!("{host}{}", escape_path(&path))
-    } else {
-        String::new()
-    };
-    let query = if query.is_empty() {
-        String::new()
-    } else {
-        format!("?{query}")
-    };
-    let fragment = if fragment.is_empty() {
-        String::new()
-    } else {
-        format!("#{fragment}")
-    };
-    Ok(Value::String(format!(
-        "{prefix}{opaque}{authority}{resource}{query}{fragment}"
-    )))
+    join_bounded(arguments, crate::Limits::new().max_bytes)
 }
 
-/// Reads one key of a parsed URL, treating a missing key as empty.
-///
-/// The reference's `GetText`, which renders whatever it finds and returns the
-/// empty string for a key that is not there. A URL a caller assembled by hand
-/// has no `opaque` key at all, so a missing key is the normal case rather than
-/// an error.
-fn text_of(values: &BTreeMap<String, Value>, key: &str) -> String {
-    values.get(key).map_or_else(String::new, Value::render)
+fn join_bounded(arguments: &[Value], limit: usize) -> Result<Value, Error> {
+    crate::arity("urlJoin", arguments.len(), 1, Some(1))?;
+    let values = support::map("urlJoin", &arguments[0])?;
+    let field = |key| {
+        values
+            .get(key)
+            .map_or(Ok(std::borrow::Cow::Borrowed("")), |value| {
+                support::bounded_text(value, limit)
+            })
+    };
+    let scheme = field("scheme")?;
+    let opaque = field("opaque")?;
+    let query = field("query")?;
+    let fragment = field("fragment")?;
+    let mut out = support::TextBuffer::new(limit);
+    let rejected = || {
+        crate::invalid(
+            "urlJoin",
+            "expects URL fields without control characters or malformed port",
+        )
+    };
+    if [&scheme, &opaque, &query, &fragment]
+        .iter()
+        .any(|text| text.chars().any(char::is_control))
+    {
+        return Err(rejected());
+    }
+    if !scheme.is_empty() {
+        out.write_str(&scheme)
+            .and_then(|()| out.write_str(if opaque.is_empty() { "://" } else { ":" }))
+            .map_err(|_| out.error())?;
+    }
+    if opaque.is_empty() {
+        let host = field("host")?;
+        let userinfo = field("userinfo")?;
+        let path = field("path")?;
+        if [&host, &userinfo, &path]
+            .iter()
+            .any(|text| text.chars().any(char::is_control))
+            || !valid_host_port(&host)
+        {
+            return Err(rejected());
+        }
+        if !userinfo.is_empty() {
+            write!(out, "{userinfo}@").map_err(|_| out.error())?;
+        }
+        out.write_str(&host)
+            .and_then(|()| escape_path(&mut out, &path))
+            .map_err(|_| out.error())?;
+    } else {
+        out.write_str(&opaque).map_err(|_| out.error())?;
+    }
+    if !query.is_empty() {
+        write!(out, "?{query}").map_err(|_| out.error())?;
+    }
+    if !fragment.is_empty() {
+        write!(out, "#{fragment}").map_err(|_| out.error())?;
+    }
+    Ok(Value::String(out.finish()))
 }
 
 /// The fields of a URL.
@@ -302,18 +369,16 @@ fn unescape(value: &str) -> String {
 /// character outside the unreserved set is percent-encoded, and a path
 /// separator is not. This is what makes `urlJoin` the inverse of `urlParse` for
 /// the path, which `urlParse` decoded.
-fn escape_path(path: &str) -> String {
-    let mut output = String::with_capacity(path.len());
+fn escape_path(output: &mut impl std::fmt::Write, path: &str) -> std::fmt::Result {
     for byte in path.bytes() {
         let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
         if unreserved || byte == b'/' {
-            output.push(char::from(byte));
+            output.write_char(char::from(byte))?;
         } else {
-            output.push('%');
-            let _ = write!(output, "{byte:02X}");
+            write!(output, "%{byte:02X}")?;
         }
     }
-    output
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,6 +387,20 @@ mod tests {
 
     use super::{DISPATCH, join, parse, split, takes_rendered_strings};
     use crate::{Context, Error, Value};
+
+    #[test]
+    fn parser_rejects_controls_and_invalid_ports_without_echoing_input() {
+        for input in [
+            "proto://host:99999/",
+            "proto://host:abc/",
+            "proto://[::1]:/",
+            "proto://host/\nsecret",
+        ] {
+            let error = parse(&[Value::String(input.to_owned())]).unwrap_err();
+            assert!(!error.to_string().contains(input));
+        }
+        assert!(parse(&[Value::String("proto://[::1]:65535/".into())]).is_ok());
+    }
 
     /// Calls the dispatch table the way `lib.rs` does, unwrapping `Some`.
     fn call(name: &str, arguments: &[Value]) -> Result<Value, Error> {

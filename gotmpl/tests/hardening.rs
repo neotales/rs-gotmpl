@@ -12,6 +12,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -19,7 +20,7 @@ use std::{
     thread,
 };
 
-use neotales_gotmpl::{Error, ParseOptions, RenderOptions, Template, Value};
+use neotales_gotmpl::{Error, FuncMap, ParseOptions, RenderOptions, Template, Value};
 
 fn map(entries: impl IntoIterator<Item = (&'static str, Value)>) -> BTreeMap<String, Value> {
     entries
@@ -275,4 +276,158 @@ fn cancellation_can_be_requested_after_render_starts() {
         template.render_typed_with_options(&values, options),
         Err(Error::Cancelled)
     );
+}
+
+#[test]
+fn groups_and_blocks_share_the_parse_and_render_depth_budget() {
+    let source = "{{ range . }}{{ if true }}{{ ((.)) }}{{ end }}{{ end }}";
+    let too_low = ParseOptions::default().with_max_nesting_depth(3);
+    assert_eq!(
+        Template::parse_with_options(source, too_low).unwrap_err(),
+        Error::ResourceLimitExceeded
+    );
+    let template = Template::parse(source).unwrap();
+    let values = BTreeMap::from([("item".into(), Value::String("x".into()))]);
+    let too_low = RenderOptions::default().with_max_nesting_depth(3);
+    assert_eq!(
+        template.render_typed_with_options(&values, too_low),
+        Err(Error::ResourceLimitExceeded)
+    );
+    assert_eq!(template.render_typed(&values).unwrap(), "x");
+}
+
+#[test]
+fn maximum_depth_is_safe_even_when_the_requested_limit_is_unbounded() {
+    let parse = ParseOptions::default().with_max_nesting_depth(usize::MAX);
+    let render = RenderOptions::default().with_max_nesting_depth(usize::MAX);
+    for depth in [100, 101] {
+        let groups = format!("{{{{ {}1{} }}}}", "(".repeat(depth), ")".repeat(depth));
+        let blocks = format!(
+            "{}1{}",
+            "{{ if true }}".repeat(depth),
+            "{{ end }}".repeat(depth)
+        );
+        for source in [&groups, &blocks] {
+            let parsed = Template::parse_with_options(source, parse);
+            if depth == 100 {
+                let parsed = parsed.unwrap();
+                assert_eq!(
+                    parsed
+                        .clone()
+                        .render_typed_with_options(&BTreeMap::new(), render)
+                        .unwrap(),
+                    "1"
+                );
+            } else {
+                assert_eq!(parsed.unwrap_err(), Error::ResourceLimitExceeded);
+            }
+        }
+    }
+    let mut named = String::from(r#"{{ template "t0" . }}"#);
+    for n in 0..101 {
+        write!(
+            named,
+            r#"{{{{ define "t{n}" }}}}{{{{ template "t{}" . }}}}{{{{ end }}}}"#,
+            n + 1
+        )
+        .unwrap();
+    }
+    named.push_str(r#"{{ define "t101" }}last{{ end }}"#);
+    assert_eq!(
+        Template::parse_with_options(&named, parse)
+            .unwrap()
+            .render_typed_with_options(&BTreeMap::new(), render),
+        Err(Error::ResourceLimitExceeded)
+    );
+}
+
+#[test]
+fn long_scans_are_cancellable_before_an_action_or_comment_finishes() {
+    for (prefix, suffix) in [("", ""), ("{{/*", "*/}}"), (r#"{{ ""#, r#"" }}"#)] {
+        let source = format!("{prefix}{}{suffix}", "x".repeat(32_768));
+        let checks = AtomicUsize::new(0);
+        let cancel = || checks.fetch_add(1, Ordering::Relaxed) >= 8;
+        assert_eq!(
+            Template::parse_with_cancellation(&source, ParseOptions::default(), &cancel)
+                .unwrap_err(),
+            Error::Cancelled
+        );
+    }
+}
+
+#[test]
+fn charges_pipeline_steps_arguments_and_field_lookup_steps() {
+    let data = map([(
+        "a",
+        Value::Map(map([("b", Value::Map(map([("c", Value::Int(1))])))])),
+    )]);
+    for source in [
+        "{{ .a.b.c }}",
+        "{{ 1 | not | not | not }}",
+        "{{ eq 1 2 3 4 5 }}",
+    ] {
+        let template = Template::parse(source).unwrap();
+        let options = RenderOptions::default().with_max_node_evaluations(4);
+        assert_eq!(
+            template.render_typed_with_options(&data, options),
+            Err(Error::ResourceLimitExceeded)
+        );
+    }
+}
+
+#[test]
+fn callback_argument_preflight_and_result_validation_bound_owned_trees() {
+    fn deep_value() -> Value {
+        (0..2048).fold(Value::Null, |value, _| Value::List(vec![value]))
+    }
+    let functions = FuncMap::new()
+        .with("consume", |_| {
+            panic!("callback must not receive an unbounded argument")
+        })
+        .with("produce", |_| Ok(deep_value()));
+    let value = deep_value();
+    assert_eq!(value.try_render(), Err(Error::ResourceLimitExceeded));
+    let data = map([("value", value)]);
+    for source in ["{{ consume .value }}", "{{ produce }}"] {
+        let template = Template::parse(source)
+            .unwrap()
+            .with_funcs(functions.clone());
+        assert_eq!(
+            template.render_typed(&data),
+            Err(Error::ResourceLimitExceeded)
+        );
+    }
+}
+
+#[test]
+fn legacy_expansion_is_bounded_by_depth_and_key_length() {
+    let template = Template::parse("literal").unwrap();
+    for key in ["a.".repeat(101), "a".repeat(4097)] {
+        assert_eq!(
+            template.render(&BTreeMap::from([(key, "data".into())])),
+            Err(Error::ResourceLimitExceeded)
+        );
+    }
+}
+
+#[test]
+fn diagnostic_debug_and_builtin_messages_hide_data_and_source_literals() {
+    let secret = "sensitive-marker";
+    let values = map([
+        ("values", Value::Map(BTreeMap::new())),
+        ("key", Value::String(secret.into())),
+    ]);
+    let template = Template::parse("{{ index .values .key }}").unwrap();
+    let error = template.render_typed(&values).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "unsupported template action: index key not found"
+    );
+    assert!(!format!("{error:?}").contains(secret));
+    let error = Template::parse(&format!(r#"{{{{ .missing | "{secret}" }}}}"#)).unwrap_err();
+    assert!(!format!("{error:?}").contains(secret));
+    let template = Template::parse(&format!(r#"{{{{ "{secret}" }}}}"#)).unwrap();
+    assert!(!format!("{template:?}").contains(secret));
+    let error = Error::function("fail", secret);
+    assert!(!format!("{error:?}").contains(secret));
 }

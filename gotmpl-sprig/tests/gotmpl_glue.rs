@@ -1,8 +1,7 @@
 //! Loading Sprig helpers into the engine, exercised against the real engine.
 //!
 //! The two libraries do not depend on each other. The value conversion is
-//! `adapter`, a workspace crate that is not published, so this file and
-//! `neotales-gotmpl`'s tests share one copy of it. What is tested here is the
+//! provided by the published bridge crate. What is tested here is the
 //! loading API the engine offers: a named group, a second group added to the
 //! same map, the hermetic set, and a refusal that comes back as a message.
 
@@ -31,7 +30,7 @@ fn one_group_registers_its_own_helpers() {
         .register_group(
             "strings",
             group_names(FunctionGroup::Strings),
-            adapter::call,
+            neotales_gotmpl_sprig::call,
         )
         .expect("the group name is not empty");
 
@@ -59,7 +58,7 @@ fn a_group_only_registers_its_own_names() {
         .register_group(
             "strings",
             group_names(FunctionGroup::Strings),
-            adapter::call,
+            neotales_gotmpl_sprig::call,
         )
         .expect("the group name is not empty");
     let error = Template::parse(r#"{{ default "fallback" .empty }}"#)
@@ -81,7 +80,7 @@ fn a_second_group_is_added_without_replacing_the_first() {
         .register_group(
             "strings",
             group_names(FunctionGroup::Strings),
-            adapter::call,
+            neotales_gotmpl_sprig::call,
         )
         .expect("the group name is not empty");
     assert!(functions.contains("upper"));
@@ -91,7 +90,7 @@ fn a_second_group_is_added_without_replacing_the_first() {
         .register_group(
             "defaults",
             group_names(FunctionGroup::Defaults),
-            adapter::call,
+            neotales_gotmpl_sprig::call,
         )
         .expect("the group name is not empty");
     assert!(functions.contains("upper"), "the first group was lost");
@@ -117,7 +116,11 @@ fn an_empty_group_name_is_refused() {
     let mut functions = FuncMap::new();
     for group in ["", "   "] {
         let error = functions
-            .register_group(group, group_names(FunctionGroup::Strings), adapter::call)
+            .register_group(
+                group,
+                group_names(FunctionGroup::Strings),
+                neotales_gotmpl_sprig::call,
+            )
             .expect_err("an empty group name is refused");
         assert_eq!(error, Error::EmptyGroupName);
     }
@@ -131,7 +134,7 @@ fn an_empty_group_name_is_refused() {
 fn the_hermetic_set_registers_in_one_call() {
     let mut functions = FuncMap::new();
     functions
-        .register_group("hermetic", &hermetic_names(), adapter::call)
+        .register_group("hermetic", &hermetic_names(), neotales_gotmpl_sprig::call)
         .expect("the group name is not empty");
     assert_eq!(functions.len(), hermetic_names().len());
     assert!(!functions.contains("now"));
@@ -149,7 +152,7 @@ fn the_hermetic_set_registers_in_one_call() {
 #[test]
 fn every_implemented_name_can_be_registered() {
     let mut functions = FuncMap::new();
-    functions.register_names(&helper_names(), adapter::call);
+    functions.register_names(&helper_names(), neotales_gotmpl_sprig::call);
     assert_eq!(functions.len(), helper_names().len());
     assert!(functions.groups().next().is_none());
 
@@ -167,7 +170,7 @@ fn the_data_structure_group_is_the_combined_set() {
         .register_group(
             "data_structures",
             group_names(FunctionGroup::DataStructures),
-            adapter::call,
+            neotales_gotmpl_sprig::call,
         )
         .expect("the group name is not empty");
     let template =
@@ -188,7 +191,7 @@ fn a_helper_refusal_carries_the_helper_message() {
         .register_group(
             "strings",
             group_names(FunctionGroup::Strings),
-            adapter::call,
+            neotales_gotmpl_sprig::call,
         )
         .expect("the group name is not empty");
     let error = Template::parse(r#"{{ trim "a" "b" }}"#)
@@ -199,12 +202,12 @@ fn a_helper_refusal_carries_the_helper_message() {
     assert_eq!(
         error,
         Error::Function {
-            name: String::new(),
+            name: "trim".to_owned(),
             message: "safe Sprig helper trim expects 1 arguments, received 2".to_owned(),
         }
     );
     assert_eq!(
         error.to_string(),
-        "safe Sprig helper trim expects 1 arguments, received 2"
+        "template function trim failed: safe Sprig helper trim expects 1 arguments, received 2"
     );
 }

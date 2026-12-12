@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -33,7 +34,9 @@ func main() {
 		panic(err)
 	}
 	var fixtures fixtureSet
-	if err := json.Unmarshal(contents, &fixtures); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(contents))
+	decoder.UseNumber()
+	if err := decoder.Decode(&fixtures); err != nil {
 		panic(err)
 	}
 	if fixtures.Version != 1 {
@@ -62,7 +65,7 @@ func main() {
 			var parsed *template.Template
 			parsed, err = template.New(fixture.Name).Funcs(functions).Option("missingkey=error").Parse(fixture.Template)
 			if err == nil {
-				err = parsed.Execute(&output, fixture.Data)
+				err = parsed.Execute(&output, exactNumbers(fixture.Data))
 			}
 			if err == nil && fixture.Output != nil && output.String() != *fixture.Output {
 				panic(fmt.Sprintf("fixture %s: got %q, want %q", fixture.Name, output.String(), *fixture.Output))
@@ -79,6 +82,33 @@ func main() {
 			panic(fmt.Sprintf("fixture %s: %v", fixture.Name, err))
 		}
 	}
+	fmt.Printf("%d/%d fixtures passed\n", len(fixtures.Cases), len(fixtures.Cases))
+}
+
+func exactNumbers(value any) any {
+	switch value := value.(type) {
+	case json.Number:
+		if number, err := value.Int64(); err == nil {
+			return number
+		}
+		if number, err := strconv.ParseUint(string(value), 10, 64); err == nil {
+			return number
+		}
+		number, err := value.Float64()
+		if err != nil {
+			panic(err)
+		}
+		return number
+	case []any:
+		for index, element := range value {
+			value[index] = exactNumbers(element)
+		}
+	case map[string]any:
+		for key, element := range value {
+			value[key] = exactNumbers(element)
+		}
+	}
+	return value
 }
 
 func emptyValue(value any) bool {
@@ -91,6 +121,14 @@ func emptyValue(value any) bool {
 		return len(value) == 0
 	case map[string]any:
 		return len(value) == 0
+	case int64:
+		return value == 0
+	case uint64:
+		return value == 0
+	case float64:
+		return value == 0
+	case nil:
+		return true
 	default:
 		return false
 	}

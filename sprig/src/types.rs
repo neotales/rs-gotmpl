@@ -83,15 +83,17 @@ fn length(name: &str, arguments: &[Value]) -> Result<Value, Error> {
         // A method is something to call rather than something with a length, and
         // neither is a number, a boolean, or a null.
         Value::Method { .. }
-        | Value::Number(_)
+        | Value::Int(_)
+        | Value::Uint(_)
         | Value::Float(_)
         | Value::Bool(_)
         | Value::Null => 0,
     };
     // A length is a count of elements or of bytes, so it is never anywhere near
     // the point where an `f64` would stop representing it exactly.
-    #[allow(clippy::cast_precision_loss)]
-    Ok(Value::Number(length as f64))
+    Ok(Value::Uint(u64::try_from(length).map_err(|_| {
+        crate::invalid(name, "length out of range")
+    })?))
 }
 
 /// Returns the name the reference's `Kind` gives a value.
@@ -107,7 +109,8 @@ fn kind(value: &Value) -> &'static str {
         // is why `Value` has two numeric variants: the reference decides from the
         // number's own spelling, so a value that came from `1.0` reports
         // `float64` and one that came from `1` reports `int`.
-        Value::Number(_) => "int",
+        Value::Int(_) => "int",
+        Value::Uint(_) => "uint",
         Value::Float(_) => "float64",
         Value::List(_) => "slice",
         Value::Map(_) => "map",
@@ -131,7 +134,7 @@ mod tests {
     }
 
     fn n(value: f64) -> Value {
-        Value::Number(value)
+        Value::Int(crate::truncated_i64(value).unwrap())
     }
 
     /// A value that was written as a float, so `kindOf` reports `float64`.

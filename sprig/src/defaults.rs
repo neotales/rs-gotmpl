@@ -6,9 +6,8 @@
 //! was handed rather than its rendering, so a list stays a list and a number
 //! stays a number, which is the entire point of the helper.
 //!
-//! The reference does not register `required`. Upstream Masterminds Sprig does,
-//! as a synonym for `fail`, and that is how it is spelled here: a missing
-//! required value stops the render with the message the template wrote.
+//! This crate retains `required` as a one-argument alias for `fail`. It is not
+//! Helm's two-argument `required` that returns a non-empty value.
 
 use crate::support::any_text;
 use crate::{Context, Error, Value, arity, invalid};
@@ -121,7 +120,7 @@ mod tests {
     }
 
     fn n(value: f64) -> Value {
-        Value::Number(value)
+        Value::Int(crate::truncated_i64(value).unwrap())
     }
 
     /// Calls a helper and renders the result the way a template would write it.

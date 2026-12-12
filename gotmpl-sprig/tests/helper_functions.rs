@@ -61,10 +61,8 @@ fn a_missing_field_is_an_error_or_null_by_configuration() {
         "{error}"
     );
 
-    let lenient = RenderOptions {
-        missing_value: MissingValueBehavior::Null,
-        ..RenderOptions::default()
-    };
+    let mut lenient = RenderOptions::default();
+    lenient.missing_value = MissingValueBehavior::Null;
     assert_eq!(
         render_with_options(source, &root, lenient).expect("a helper can answer for a null"),
         "fallback"
@@ -83,10 +81,8 @@ fn the_behavior_does_not_change_a_value_that_is_present() {
         )])),
     )]);
     for missing_value in [MissingValueBehavior::Error, MissingValueBehavior::Null] {
-        let options = RenderOptions {
-            missing_value,
-            ..RenderOptions::default()
-        };
+        let mut options = RenderOptions::default();
+        options.missing_value = missing_value;
         assert_eq!(
             render_with_options(source, &root, options).expect("renders"),
             "actual",
@@ -259,7 +255,7 @@ fn a_helper_called_with_the_wrong_arity_is_reported() {
     assert_eq!(
         error,
         Error::Function {
-            name: String::new(),
+            name: "first".to_owned(),
             message: "safe Sprig helper first expects 1 arguments, received 5".to_owned(),
         }
     );

@@ -13,6 +13,8 @@
 //! newline. `fromJson` answers an unparsable document with an empty string
 //! rather than failing the template, so pointing it at an optional value is safe.
 
+use std::borrow::Cow;
+
 use crate::support;
 use crate::{Context, Error, Value, arity, invalid};
 
@@ -20,26 +22,32 @@ use crate::{Context, Error, Value, arity, invalid};
 pub(super) const DISPATCH: crate::Dispatch =
     |name, arguments, context| dispatch(name, arguments, context);
 
-// No encoding helper reads the call site; only `env` and `expandenv` do.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn dispatch(
     name: &str,
     arguments: &[Value],
-    _context: &Context<'_>,
+    context: &Context<'_>,
 ) -> Option<Result<Value, Error>> {
     let result = match name {
-        "b64enc" => b64enc(arguments),
-        "b64dec" => b64dec(arguments),
-        "b32enc" => b32enc(arguments),
-        "b32dec" => b32dec(arguments),
-        "toJson" => to_json(arguments, Layout::Compact),
-        "toPrettyJson" => to_json(arguments, Layout::Indented),
-        "toRawJson" => to_json(arguments, Layout::Relaxed),
-        "fromJson" => from_json(arguments),
-        "toStrings" => to_strings(arguments),
+        "b64enc" => b64enc(arguments, context),
+        "b64dec" => b64dec(arguments, context),
+        "b32enc" => b32enc(arguments, context),
+        "b32dec" => b32dec(arguments, context),
+        "toJson" => to_json(arguments, Layout::Compact, context),
+        "toPrettyJson" => to_json(arguments, Layout::Indented, context),
+        "toRawJson" => to_json(arguments, Layout::Relaxed, context),
+        "fromJson" => from_json(arguments, context),
+        "toStrings" => to_strings(arguments, context.limits().max_bytes),
         _ => return None,
     };
-    Some(result)
+    Some(result.and_then(|value| {
+        if let Value::String(text) = &value
+            && text.len() > context.limits().max_bytes
+        {
+            return Err(crate::limit("output bytes", context.limits().max_bytes));
+        }
+        Ok(value)
+    }))
 }
 
 /// Reports whether this module's helper wants rendered string arguments.
@@ -55,6 +63,11 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 
 /// The standard base32 alphabet, RFC 4648 without padding rules of its own.
 const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn bounded_text<'a>(value: &'a Value, context: &Context<'_>) -> Result<Cow<'a, str>, Error> {
+    let limits = context.limits();
+    support::bounded_text(value, limits.max_bytes.min(limits.max_work))
+}
 
 /// The code points `toRawJson` writes as itself, as sorted disjoint ranges.
 ///
@@ -450,9 +463,21 @@ impl Layout {
 /// `Base64Encode` writes the padded form of Go's standard alphabet, so the
 /// output is a multiple of four characters and a one- or two-byte input keeps
 /// its `=` padding.
-fn b64enc(arguments: &[Value]) -> Result<Value, Error> {
+fn b64enc(arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity("b64enc", arguments.len(), 1, Some(1))?;
-    Ok(Value::String(base64_encode(&argument_bytes(arguments))))
+    let text = bounded_text(&arguments[0], context)?;
+    if text
+        .len()
+        .div_ceil(3)
+        .checked_mul(4)
+        .is_none_or(|n| n > context.limits().max_bytes)
+    {
+        return Err(Error::ResourceLimit {
+            resource: "output bytes",
+            limit: context.limits().max_bytes,
+        });
+    }
+    Ok(Value::String(base64_encode(text.as_bytes())))
 }
 
 /// Decodes standard base64, reporting Go's error text instead of failing.
@@ -460,27 +485,37 @@ fn b64enc(arguments: &[Value]) -> Result<Value, Error> {
 /// `Base64Decode` returns a rendered message for input it cannot read, which is
 /// what `{{ b64dec "!" }}` showing `illegal base64 data at input byte 0` in
 /// the reference comes from: the helper answers, it does not abort the template.
-fn b64dec(arguments: &[Value]) -> Result<Value, Error> {
+fn b64dec(arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity("b64dec", arguments.len(), 1, Some(1))?;
-    let text = support::any_text(&arguments[0]);
+    let text = bounded_text(&arguments[0], context)?;
     if let Some(offset) = go_base64_invalid_offset(&text) {
         return Ok(go_error("base64", offset));
     }
     let Some(decoded) = base64_decode(&strip_line_breaks(&text)) else {
         return Ok(go_error("base64", go_base64_padding_offset(&text)));
     };
-    Ok(Value::String(
-        String::from_utf8_lossy(&decoded).into_owned(),
-    ))
+    decoded_text(decoded, context.limits().max_bytes)
 }
 
 /// Encodes a string as padded standard base32.
-fn b32enc(arguments: &[Value]) -> Result<Value, Error> {
+fn b32enc(arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity("b32enc", arguments.len(), 1, Some(1))?;
+    let text = bounded_text(&arguments[0], context)?;
+    if text
+        .len()
+        .div_ceil(5)
+        .checked_mul(8)
+        .is_none_or(|n| n > context.limits().max_bytes)
+    {
+        return Err(Error::ResourceLimit {
+            resource: "output bytes",
+            limit: context.limits().max_bytes,
+        });
+    }
     let mut out = String::new();
     let mut buffer = 0_u32;
     let mut bits = 0_u32;
-    for byte in argument_bytes(arguments) {
+    for byte in text.bytes() {
         // The bits left over from the previous byte sit at the bottom of the
         // buffer, so the next byte lands above them and the encoder always reads
         // from the top. The mask drops the rest.
@@ -501,9 +536,9 @@ fn b32enc(arguments: &[Value]) -> Result<Value, Error> {
 }
 
 /// Decodes standard base32, reporting Go's error text instead of failing.
-fn b32dec(arguments: &[Value]) -> Result<Value, Error> {
+fn b32dec(arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity("b32dec", arguments.len(), 1, Some(1))?;
-    let text = support::any_text(&arguments[0]);
+    let text = bounded_text(&arguments[0], context)?;
     if let Some(offset) = go_base32_invalid_offset(&text) {
         return Ok(go_error("base32", offset));
     }
@@ -544,15 +579,43 @@ fn b32dec(arguments: &[Value]) -> Result<Value, Error> {
             bits -= 8;
         }
     }
-    Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    decoded_text(bytes, context.limits().max_bytes)
+}
+
+fn decoded_text(bytes: Vec<u8>, limit: usize) -> Result<Value, Error> {
+    use std::fmt::Write as _;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Value::String(text)),
+        Err(error) => {
+            let mut out = support::TextBuffer::new(limit);
+            for chunk in error.as_bytes().utf8_chunks() {
+                out.write_str(chunk.valid()).map_err(|_| out.error())?;
+                if !chunk.invalid().is_empty() {
+                    out.write_char('\u{fffd}').map_err(|_| out.error())?;
+                }
+            }
+            Ok(Value::String(out.finish()))
+        }
+    }
 }
 
 /// Serializes a value as JSON in one of the three spellings.
-fn to_json(arguments: &[Value], layout: Layout) -> Result<Value, Error> {
+fn to_json(arguments: &[Value], layout: Layout, context: &Context<'_>) -> Result<Value, Error> {
     arity(layout.helper(), arguments.len(), 1, Some(1))?;
-    let mut out = String::new();
+    validate_json(&arguments[0], context, 0, &mut 0)?;
+    let mut out = BoundedWriter {
+        text: String::new(),
+        limit: context.limits().max_bytes,
+        exceeded: false,
+    };
     write_value(&mut out, &arguments[0], layout, 0);
-    Ok(Value::String(out))
+    if out.exceeded {
+        return Err(Error::ResourceLimit {
+            resource: "output bytes",
+            limit: out.limit,
+        });
+    }
+    Ok(Value::String(out.text))
 }
 
 /// Parses JSON, answering an empty string for anything unreadable.
@@ -561,10 +624,23 @@ fn to_json(arguments: &[Value], layout: Layout) -> Result<Value, Error> {
 /// argument is read as the text it renders to — `[1 2]` — which is not JSON and
 /// therefore yields the empty string. A document that is valid JSON but not an
 /// object, such as `1`, is a number.
-fn from_json(arguments: &[Value]) -> Result<Value, Error> {
+fn from_json(arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
     arity("fromJson", arguments.len(), 1, Some(1))?;
-    let text = support::any_text(&arguments[0]);
-    Ok(parse_json(&text).unwrap_or_else(|| Value::String(String::new())))
+    let text = bounded_text(&arguments[0], context)?;
+    match parse_json(&text, context) {
+        Ok(value) => Ok(value),
+        Err(JsonError::Syntax) => Ok(Value::String(String::new())),
+        Err(JsonError::Limit(resource, limit)) => Err(Error::ResourceLimit { resource, limit }),
+    }
+}
+
+pub(super) fn must_from_json(arguments: &[Value], context: &Context<'_>) -> Result<Value, Error> {
+    arity("mustFromJson", arguments.len(), 1, Some(1))?;
+    let text = bounded_text(&arguments[0], context)?;
+    parse_json(&text, context).map_err(|error| match error {
+        JsonError::Syntax => invalid("mustFromJson", "invalid JSON"),
+        JsonError::Limit(resource, limit) => Error::ResourceLimit { resource, limit },
+    })
 }
 
 /// Renders every element of a list as a string.
@@ -572,28 +648,24 @@ fn from_json(arguments: &[Value]) -> Result<Value, Error> {
 /// `ToStrings` drops the null elements, accepts a scalar as a one-element list,
 /// and answers a null argument with an empty list. So `{{ list 1 nil 2 | toStrings }}`
 /// renders `[1 2]` — the missing element leaves no gap to line up columns with.
-fn to_strings(arguments: &[Value]) -> Result<Value, Error> {
+fn to_strings(arguments: &[Value], limit: usize) -> Result<Value, Error> {
     arity("toStrings", arguments.len(), 1, Some(1))?;
-    let values = arguments[0]
-        .as_list()
-        .iter()
-        .filter(|value| !matches!(value, Value::Null))
-        .map(|value| Value::String(value.render()))
-        .collect();
-    Ok(Value::List(values))
+    let values = match &arguments[0] {
+        Value::List(items) => items.as_slice(),
+        Value::Null | Value::Method { .. } => &[],
+        other => std::slice::from_ref(other),
+    };
+    let mut result = Vec::new();
+    let mut remaining = limit;
+    for value in values.iter().filter(|value| !matches!(value, Value::Null)) {
+        let text = support::bounded_text(value, remaining)?;
+        remaining -= text.len();
+        result.push(Value::String(text.into_owned()));
+    }
+    Ok(Value::List(result))
 }
 
-/// The bytes a helper encodes.
-///
-/// The reference reads its argument with `S`, which renders any value, so a
-/// number or boolean encodes as the text it prints as. A list renders in the
-/// structural form `Value::render` gives it, which is what a template that
-/// encodes the wrong thing would have written anyway.
-fn argument_bytes(arguments: &[Value]) -> Vec<u8> {
-    support::any_text(&arguments[0]).into_bytes()
-}
-
-/// Returns the six-bit value of a base32 character.
+/// Returns the five-bit value of a base32 character.
 fn base32_value(character: char) -> Option<u8> {
     BASE32
         .iter()
@@ -744,29 +816,93 @@ fn go_base32_padding_offset(value: &str, source_length: usize, padding: Option<u
     value.len()
 }
 
+struct BoundedWriter {
+    text: String,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedWriter {
+    fn push_str(&mut self, value: &str) {
+        if value.len() > self.limit.saturating_sub(self.text.len()) {
+            self.exceeded = true;
+        } else if !self.exceeded {
+            self.text.push_str(value);
+        }
+    }
+    fn push(&mut self, value: char) {
+        self.push_str(value.encode_utf8(&mut [0; 4]));
+    }
+}
+
+fn validate_json(
+    value: &Value,
+    context: &Context<'_>,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<(), Error> {
+    let limits = context.limits();
+    let max_depth = limits.max_depth.min(128);
+    if depth > max_depth {
+        return Err(Error::ResourceLimit {
+            resource: "depth",
+            limit: max_depth,
+        });
+    }
+    *nodes += 1;
+    if *nodes > limits.max_items {
+        return Err(Error::ResourceLimit {
+            resource: "items",
+            limit: limits.max_items,
+        });
+    }
+    if *nodes > limits.max_work {
+        return Err(Error::ResourceLimit {
+            resource: "work",
+            limit: limits.max_work,
+        });
+    }
+    match value {
+        Value::Float(n) if !n.is_finite() => {
+            return Err(invalid("toJson", "non-finite number is not JSON"));
+        }
+        Value::Method { .. } => return Err(invalid("toJson", "method cannot be serialized")),
+        Value::List(values) => {
+            for item in values {
+                validate_json(item, context, depth + 1, nodes)?;
+            }
+        }
+        Value::Map(values) => {
+            for item in values.values() {
+                validate_json(item, context, depth + 1, nodes)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Writes one JSON value, indenting when the layout asks for it.
-fn write_value(out: &mut String, value: &Value, layout: Layout, depth: usize) {
+fn write_value(out: &mut BoundedWriter, value: &Value, layout: Layout, depth: usize) {
+    if out.exceeded {
+        return;
+    }
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        Value::Number(number) => out.push_str(&json_number(*number)),
+        Value::Int(number) => out.push_str(&number.to_string()),
+        Value::Uint(number) => out.push_str(&number.to_string()),
         // A float that came from `1.0` is written `1.0`, which is what the
         // reference does: it keeps the literal's scale rather than normalising
         // it away.
-        Value::Float(number) => out.push_str(&super::render_float(*number)),
+        Value::Float(number) => out.push_str(&json_number(*number)),
         // An object serializes as its display string, because that is what the
         // value reads as everywhere else.
         Value::Object { display, .. } => {
             write_string(out, display, layout);
         }
-        // A method has no JSON form, and a template that serializes one is
-        // asking for something that cannot be represented; the reference's JSON
-        // writer raises rather than inventing a spelling.
-        Value::Method { helper, .. } => {
-            out.push('"');
-            out.push_str(helper);
-            out.push('"');
-        }
+        // The validator rejects a method before the writer is called.
+        Value::Method { .. } => unreachable!("validated JSON excludes method values"),
         Value::String(text) => write_string(out, text, layout),
         Value::List(values) => {
             // An empty list stays on one line; the writer has nothing to indent.
@@ -813,10 +949,12 @@ fn write_value(out: &mut String, value: &Value, layout: Layout, depth: usize) {
 ///
 /// The writer uses `\n` for its line ending and two spaces per level, which is
 /// what makes `toPrettyJson (dict "key" "value")` a three-line document.
-fn write_break(out: &mut String, layout: Layout, depth: usize) {
+fn write_break(out: &mut BoundedWriter, layout: Layout, depth: usize) {
     if layout.is_indented() {
         out.push('\n');
-        out.extend(std::iter::repeat_n(' ', depth * 2));
+        for _ in 0..depth * 2 {
+            out.push(' ');
+        }
     }
 }
 
@@ -829,10 +967,13 @@ fn write_break(out: &mut String, layout: Layout, depth: usize) {
 /// `toRawJson` uses the relaxed encoder, which escapes only the two characters
 /// JSON itself reserves and the control characters, and keeps the uppercase hex
 /// digits the writer chose.
-fn write_string(out: &mut String, text: &str, layout: Layout) {
+fn write_string(out: &mut BoundedWriter, text: &str, layout: Layout) {
     let relaxed = layout.is_relaxed();
     out.push('"');
     for character in text.chars() {
+        if out.exceeded {
+            return;
+        }
         match character {
             '"' if relaxed => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -881,7 +1022,7 @@ fn relaxed_allows(code: u32) -> bool {
 }
 
 /// Writes a `\\uXXXX` escape for one UTF-16 code unit.
-fn write_unit_escape(out: &mut String, unit: u16, relaxed: bool) {
+fn write_unit_escape(out: &mut BoundedWriter, unit: u16, relaxed: bool) {
     const LOWER: &[u8; 16] = b"0123456789abcdef";
     const UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let digits = if relaxed { UPPER } else { LOWER };
@@ -899,22 +1040,23 @@ fn write_unit_escape(out: &mut String, unit: u16, relaxed: bool) {
 /// reasonable: below `1e-6` or at `1e21` and above it goes exponential, with a
 /// signed exponent and no padding on a negative one.
 ///
-/// A `Value` number is an `f64`, so it cannot remember how many digits a literal
-/// had: `fromJson "1.0" | toJson` answers `1` here, where the reference's decimal
-/// answers `1.0`, and `fromJson "-0"` answers `-0` where the decimal answers `0`.
-/// Go answers as this does. Preserving the scale would mean changing the value
-/// model, which is a larger decision than a JSON helper should make on its own.
+/// Float values keep a decimal point or exponent so parsing this output does
+/// not change the numeric variant or discard negative zero. Integers bypass
+/// this formatter and retain all 64 bits.
 fn json_number(value: f64) -> String {
-    // The reference stores numbers as decimals, which cannot hold a NaN or an
-    // infinity, so there is no JSON spelling of one to copy.
-    if !value.is_finite() {
-        return Value::Number(value).render();
-    }
+    debug_assert!(
+        value.is_finite(),
+        "validated JSON excludes non-finite numbers"
+    );
     let magnitude = value.abs();
     if magnitude != 0.0 && !(1e-6..1e21).contains(&magnitude) {
         return json_exponent(value);
     }
-    format!("{value}")
+    let mut text = value.to_string();
+    if !text.contains('.') {
+        text.push_str(".0");
+    }
+    text
 }
 
 /// Writes a number in Go's JSON exponent form.
@@ -941,16 +1083,45 @@ fn json_exponent(value: f64) -> String {
 }
 
 /// Parses a JSON document, or `None` for anything unreadable.
-fn parse_json(text: &str) -> Option<Value> {
-    let mut parser = Parser { rest: text };
-    let value = parser.value()?;
+#[derive(Clone, Copy)]
+enum JsonError {
+    Syntax,
+    Limit(&'static str, usize),
+}
+
+fn parse_json(text: &str, context: &Context<'_>) -> Result<Value, JsonError> {
+    let limits = *context.limits();
+    if text.len() > limits.max_bytes {
+        return Err(JsonError::Limit("input bytes", limits.max_bytes));
+    }
+    if text.len() > limits.max_work {
+        return Err(JsonError::Limit("work", limits.max_work));
+    }
+    let mut parser = Parser {
+        rest: text,
+        depth: 0,
+        nodes: 0,
+        limited: None,
+        limits,
+    };
+    let value = parser
+        .value()
+        .ok_or_else(|| parser.limited.unwrap_or(JsonError::Syntax))?;
     parser.skip_whitespace();
-    parser.rest.is_empty().then_some(value)
+    if parser.rest.is_empty() {
+        Ok(value)
+    } else {
+        Err(JsonError::Syntax)
+    }
 }
 
 /// A recursive-descent reader over one JSON document.
 struct Parser<'a> {
     rest: &'a str,
+    depth: usize,
+    nodes: usize,
+    limited: Option<JsonError>,
+    limits: crate::Limits,
 }
 
 impl Parser<'_> {
@@ -982,8 +1153,22 @@ impl Parser<'_> {
 
     /// Reads any JSON value.
     fn value(&mut self) -> Option<Value> {
+        if self.depth > self.limits.max_depth.min(128) {
+            self.limited = Some(JsonError::Limit("depth", self.limits.max_depth.min(128)));
+            return None;
+        }
+        if self.nodes >= self.limits.max_items {
+            self.limited = Some(JsonError::Limit("items", self.limits.max_items));
+            return None;
+        }
+        if self.nodes >= self.limits.max_work {
+            self.limited = Some(JsonError::Limit("work", self.limits.max_work));
+            return None;
+        }
+        self.nodes += 1;
         self.skip_whitespace();
-        match self.peek()? {
+        self.depth += 1;
+        let result = match self.peek()? {
             '{' => self.object(),
             '[' => self.array(),
             '"' => self.string().map(Value::String),
@@ -991,7 +1176,9 @@ impl Parser<'_> {
             'f' => self.literal("false", Value::Bool(false)),
             'n' => self.literal("null", Value::Null),
             _ => self.number(),
-        }
+        };
+        self.depth -= 1;
+        result
     }
 
     /// Reads a `null`, `true`, or `false` keyword.
@@ -1112,6 +1299,9 @@ impl Parser<'_> {
     /// Reads four hexadecimal digits.
     fn hex4(&mut self) -> Option<u16> {
         let digits = self.rest.get(..4)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let value = u16::from_str_radix(digits, 16).ok()?;
         self.rest = &self.rest[4..];
         Some(value)
@@ -1126,12 +1316,26 @@ impl Parser<'_> {
             .unwrap_or(self.rest.len());
         let token = self.rest.get(..end)?;
         self.rest = &self.rest[end..];
-        Some(Value::Number(parse_number(token)?))
+        validate_number(token)?;
+        if !token.contains(['.', 'e', 'E']) {
+            if let Ok(value) = token.parse::<i64>() {
+                return Some(Value::Int(value));
+            }
+            if let Ok(value) = token.parse::<u64>() {
+                return Some(Value::Uint(value));
+            }
+            return None;
+        }
+        token
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(Value::Float)
     }
 }
 
-/// Reads a JSON number literal, or `None` when the token is not one.
-fn parse_number(token: &str) -> Option<f64> {
+/// Checks the lexical grammar independently of the numeric representation.
+fn validate_number(token: &str) -> Option<()> {
     let (mantissa, exponent) = match token.find(['e', 'E']) {
         Some(at) => (&token[..at], Some(&token[at + 1..])),
         None => (token, None),
@@ -1151,16 +1355,63 @@ fn parse_number(token: &str) -> Option<f64> {
     if fraction.is_some_and(|part| !all_digits(part)) {
         return None;
     }
-    if exponent.is_some_and(|part| !all_digits(part.strip_prefix('-').unwrap_or(part))) {
+    if exponent.is_some_and(|part| !all_digits(part.strip_prefix(['-', '+']).unwrap_or(part))) {
         return None;
     }
-    token.parse::<f64>().ok()
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Context, Error, Value, base64_encode, dispatch};
     use std::collections::BTreeMap;
+
+    // Parser and serializer boundary regression.
+    #[test]
+    fn json_rejects_nonfinite_and_reads_positive_exponents() {
+        assert!(helper("toJson", &[Value::Float(f64::INFINITY)]).is_err());
+        assert_ne!(helper("fromJson", &[text("1e+21")]).unwrap(), text(""));
+        assert_eq!(
+            helper("fromJson", &[text("18446744073709551615")]).unwrap(),
+            Value::Uint(u64::MAX)
+        );
+        assert_eq!(
+            helper("toJson", &[Value::Uint(u64::MAX)]).unwrap(),
+            text("18446744073709551615")
+        );
+    }
+
+    #[test]
+    fn json_exact_output_limit_and_typed_parse_limits() {
+        let mut limits = crate::Limits {
+            max_bytes: 3,
+            ..crate::Limits::default()
+        };
+        let context = Context::default().with_limits(limits);
+        assert_eq!(
+            dispatch("toJson", &[text("x")], &context).unwrap().unwrap(),
+            text("\"x\"")
+        );
+        assert!(matches!(
+            dispatch("toJson", &[text("xy")], &context).unwrap(),
+            Err(Error::ResourceLimit { .. })
+        ));
+        limits.max_bytes = 100;
+        limits.max_items = 1;
+        let context = Context::default().with_limits(limits);
+        assert!(matches!(
+            dispatch("fromJson", &[text("[1]")], &context).unwrap(),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert!(matches!(
+            super::must_from_json(&[text("[1]")], &context),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert!(matches!(
+            super::must_from_json(&[text("!")], &context),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
 
     /// Calls an encoding helper, so a test cannot pass by accident on a name this
     /// module does not claim.
@@ -1176,7 +1427,11 @@ mod tests {
     }
 
     fn number(value: f64) -> Value {
-        Value::Number(value)
+        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+            Value::Int(crate::truncated_i64(value).unwrap())
+        } else {
+            Value::Float(value)
+        }
     }
 
     /// Builds a map, for readable JSON expectations.
@@ -1668,8 +1923,8 @@ mod tests {
         assert_eq!(helper("toJson", &[number(1.0)]).expect("toJson"), text("1"));
         assert_eq!(helper("toJson", &[number(0.0)]).expect("toJson"), text("0"));
         assert_eq!(
-            helper("toJson", &[number(-0.0)]).expect("toJson"),
-            text("-0")
+            helper("toJson", &[Value::Float(-0.0)]).expect("toJson"),
+            text("-0.0")
         );
         assert_eq!(
             helper("toJson", &[number(1.5)]).expect("toJson"),
@@ -1691,7 +1946,7 @@ mod tests {
         );
         assert_eq!(
             helper("toJson", &[number(1e20)]).expect("toJson"),
-            text("100000000000000000000")
+            text("100000000000000000000.0")
         );
         // Out of that range Go switches to exponent form, with a signed exponent
         // and with the padding taken back off a negative one.
