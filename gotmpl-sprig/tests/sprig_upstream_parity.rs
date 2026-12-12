@@ -434,14 +434,7 @@ fn an_out_of_scope_entry_is_a_real_reference_helper() {
     }
 }
 
-/// The clock exception is exactly the two helpers that are recorded as such.
-///
-/// The crate documents that every helper is a pure function of its arguments
-/// except `now` and `ago`, which read the clock. That claim is only worth
-/// anything if it is checked: a third helper that read the time would make a
-/// rendered file differ between two runs, and a reader relying on the claim would
-/// be misled. The list is checked against the recorded file *and* against what is
-/// actually implemented, so neither can drift from the other unnoticed.
+/// The fixture records the helpers that require a caller-supplied clock.
 #[test]
 fn the_clock_reading_exception_is_exactly_the_recorded_helpers() {
     let recorded = clock_reading_names();
@@ -466,32 +459,14 @@ fn the_clock_reading_exception_is_exactly_the_recorded_helpers() {
     }
 }
 
-/// A helper that reads the clock must be in the recorded list.
-///
-/// This is the same guarantee from the other direction, and it is the one that
-/// would catch a new clock-reading helper being added without anyone recording
-/// it. The names are spelled out rather than derived, because the whole point is
-/// to notice when the set changes.
 #[test]
-fn no_helper_reads_the_clock_without_being_recorded() {
+fn clock_helpers_are_registered_only_by_the_full_set() {
     let recorded = clock_reading_names();
-    for name in neotales_sprig::helper_names() {
-        // The two date helpers that take an explicit time are pure: `date` and
-        // `toDate` read the value they are given.
-        if name == "now" || name == "ago" {
-            assert!(
-                recorded.contains_key(name),
-                "{name} reads the clock and must be recorded as doing so"
-            );
-        }
-    }
-    // A helper that is recorded must exist, so a stale entry cannot silently
-    // keep the guarantee true by naming nothing.
+    let full = sprig_functions();
+    let hermetic = support::hermetic_functions();
     for name in recorded.keys() {
-        assert!(
-            neotales_sprig::helper_names().contains(&name.as_str()),
-            "{name} is recorded as reading the clock but is not implemented"
-        );
+        assert!(full.contains(name));
+        assert!(!hermetic.contains(name));
     }
 }
 

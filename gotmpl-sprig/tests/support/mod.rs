@@ -19,7 +19,7 @@ pub(crate) fn sprig_functions() -> FuncMap {
 /// The helpers in one Go Sprig group.
 pub(crate) fn group_functions(group: FunctionGroup) -> FuncMap {
     let mut functions = FuncMap::new();
-    neotales_gotmpl_sprig::register_group(&mut functions, group.as_str(), group)
+    neotales_gotmpl_sprig::register_group(&mut functions, group)
         .expect("a group name from FunctionGroup::as_str is not empty");
     functions
 }

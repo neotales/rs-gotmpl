@@ -17,7 +17,8 @@
   fractional or out-of-range numbers.
 - Add a fallback arm to external matches on non-exhaustive enums. Build engine
   options with `ParseOptions::new()` or `RenderOptions::new()` and their setters.
-  Use `Error::function` to construct a callback error.
+  Use `parse_with_options` and `render_typed_with_options` in place of the
+  old `*_with_limits` aliases. Use `Error::function` to construct a callback error.
 - Use `neotales-gotmpl-sprig` instead of copying the private adapter. Supply a clock
   to `now` and `ago` and an environment map to `env` and `expandenv`.
 - Range operands must be lists, maps, or null. List indices are integers.

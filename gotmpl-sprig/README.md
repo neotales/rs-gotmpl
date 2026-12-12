@@ -11,7 +11,7 @@ Converts values and registers Sprig helpers in `neotales-gotmpl`.
 ## Install
 
 ```sh
-cargo add neotales-gotmpl@0.1.0 neotales-gotmpl-sprig@0.1.0
+cargo add neotales-gotmpl@0.1.0 neotales-gotmpl-sprig@0.1.0 neotales-sprig@0.1.0
 ```
 
 ## What you can do 🔧
@@ -45,25 +45,34 @@ The snapshot is fixed for every render using that map.
 use std::collections::BTreeMap;
 use neotales_gotmpl::{Error, FuncMap, Template};
 use neotales_gotmpl_sprig::{Context, register_all_with_context};
+use neotales_sprig::Limits;
 
+let mut limits = Limits::new();
+limits.max_bytes = 4096;
 let context = Context::new()
     .with_env(BTreeMap::from([("REGION".into(), "eu-west".into())]))
-    .with_utc_timestamp(0, 0);
+    .with_utc_timestamp(60, 0)
+    .with_limits(limits);
 let mut functions = FuncMap::new();
 register_all_with_context(&mut functions, context);
-let template = Template::parse(r#"{{ env "REGION" }} @ {{ now | date "2006-01-02" }}"#)?
+let template = Template::parse(r#"{{ env "REGION" }} @ {{ now | date "2006-01-02" }} ({{ ago 0 }})"#)?
     .with_funcs(functions);
-assert_eq!(template.render_typed(&BTreeMap::new())?, "eu-west @ 1970-01-01");
+assert_eq!(template.render_typed(&BTreeMap::new())?, "eu-west @ 1970-01-01 (1m0s)");
 # Ok::<(), Error>(())
 ```
 
-Use `call` or `call_with` to invoke one helper. `to_sprig` and `from_sprig` return
-typed conversion errors for unsupported variants or size and depth limits. The bridge
-does not read host state. Consult the [engine
-README](https://github.com/neotales/rs-gotmpl/blob/dev/gotmpl/README.md) and the
-[Sprig README](https://github.com/neotales/rs-gotmpl/blob/dev/sprig/README.md) for
-compatibility notes. Registered helpers override engine built-ins with the same name,
-including Sprig's standalone `len`.
+Use `call` or `call_with` to invoke one helper. `to_sprig_value` and
+`from_sprig_value` return `BridgeError` for unsupported variants or conversion
+limits. The bridge does not read host state.
+
+| Area | 0.1.0 behavior |
+| --- | --- |
+| `regexReplaceAll` | Takes pattern, replacement, subject. Masterminds Sprig takes pattern, subject, replacement. |
+| Built-in names | Registered Sprig helpers override engine built-ins with the same name, including `len`. |
+
+See the [engine README](https://github.com/neotales/rs-gotmpl/blob/dev/gotmpl/README.md)
+and [Sprig README](https://github.com/neotales/rs-gotmpl/blob/dev/sprig/README.md)
+for the supported Go syntax and helper behavior.
 
 ## Licence
 

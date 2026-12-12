@@ -14,6 +14,33 @@
       "output": "hello acme on linux/x86_64"
     },
     {
+      "name": "exact_typed_numbers",
+      "template": "{{ .signed }}|{{ .unsigned }}|{{ .float }}",
+      "data": {
+        "signed": -9007199254740993,
+        "unsigned": 18446744073709551615,
+        "float": 2.5
+      },
+      "output": "-9007199254740993|18446744073709551615|2.5"
+    },
+    {
+      "name": "core_comparisons_and_short_circuit",
+      "template": "{{ eq 3 1 2 3 }}|{{ lt .signed .unsigned }}|{{ and false (index \"x\" 2) }}|{{ or \"ok\" (index \"x\" 2) }}",
+      "data": {
+        "signed": -1,
+        "unsigned": 18446744073709551615
+      },
+      "output": "true|true|false|ok"
+    },
+    {
+      "name": "range_variable_collection_and_index",
+      "template": "{{ $items := .items }}{{ range $i, $v := $items }}{{ index $.items $i }}={{ $v }};{{ end }}",
+      "data": {
+        "items": ["a", "b"]
+      },
+      "output": "a=a;b=b;"
+    },
+    {
       "name": "trim_markers_and_comments",
       "template": "hello \n {{- .env.NAME -}} \t {{/* ignored */}}!",
       "data": {

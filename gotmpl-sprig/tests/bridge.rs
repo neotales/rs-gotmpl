@@ -4,9 +4,9 @@ use std::{collections::BTreeMap, fmt::Debug};
 
 use neotales_gotmpl::{Error, FuncMap, Template, Value};
 use neotales_gotmpl_sprig::{
-    Context, ConversionError, MAX_CONVERSION_DEPTH, call, call_with, from_sprig, register_all,
+    BridgeError, Context, MAX_CONVERSION_DEPTH, call, call_with, from_sprig_value, register_all,
     register_all_with_context, register_group, register_group_with_context, register_hermetic,
-    register_hermetic_with_context, to_sprig,
+    register_hermetic_with_context, to_sprig_value,
 };
 use neotales_sprig::{FunctionGroup, Value as SprigValue};
 
@@ -34,7 +34,10 @@ fn values_round_trip_without_losing_types() {
             ),
         ]),
     };
-    assert_eq!(from_sprig(to_sprig(&value).unwrap()).unwrap(), value);
+    assert_eq!(
+        from_sprig_value(to_sprig_value(&value).unwrap()).unwrap(),
+        value
+    );
 }
 
 #[test]
@@ -43,37 +46,51 @@ fn conversion_depth_is_checked_in_both_directions() {
     for _ in 0..MAX_CONVERSION_DEPTH {
         value = Value::List(vec![value]);
     }
-    let converted = to_sprig(&value).unwrap();
-    assert_eq!(from_sprig(converted).unwrap(), value);
+    let converted = to_sprig_value(&value).unwrap();
+    assert_eq!(from_sprig_value(converted).unwrap(), value);
     value = Value::List(vec![value]);
-    assert_eq!(to_sprig(&value), Err(ConversionError::DepthLimit));
+    assert_eq!(to_sprig_value(&value), Err(BridgeError::DepthLimit));
 
     let mut value = SprigValue::Null;
     for _ in 0..20_000 {
         value = SprigValue::List(vec![value]);
     }
-    assert_eq!(from_sprig(value), Err(ConversionError::DepthLimit));
+    assert_eq!(from_sprig_value(value), Err(BridgeError::DepthLimit));
 }
 
 #[test]
 fn conversion_size_limit_uses_typed_errors_in_both_directions() {
     let wide = "x".repeat(neotales_sprig::Limits::new().max_bytes + 1);
     let value = Value::String(wide);
-    assert_eq!(to_sprig(&value), Err(ConversionError::SizeLimit));
+    assert_eq!(to_sprig_value(&value), Err(BridgeError::SizeLimit));
     let Value::String(wide) = value else {
         unreachable!();
     };
     assert_eq!(
-        from_sprig(SprigValue::String(wide)),
-        Err(ConversionError::SizeLimit)
+        from_sprig_value(SprigValue::String(wide)),
+        Err(BridgeError::SizeLimit)
     );
+}
+
+#[test]
+fn nested_arguments_and_results_can_use_the_entire_node_budget() {
+    let mut limits = neotales_sprig::Limits::new();
+    limits.max_items = 3;
+    let context = Context::new().with_limits(limits);
+    let inner = Value::List(vec![Value::Null]);
+    let outer = Value::List(vec![inner.clone()]);
+    assert_eq!(
+        call_with("first", std::slice::from_ref(&outer), &context).unwrap(),
+        inner
+    );
+    assert_eq!(call_with("list", &[inner], &context).unwrap(), outer);
 }
 
 #[test]
 fn public_traits_remain_available() {
     fn shared<T: Clone + Debug + Send + Sync>() {}
     shared::<Context>();
-    shared::<ConversionError>();
+    shared::<BridgeError>();
 }
 
 #[test]
@@ -106,7 +123,11 @@ fn registration_variants_capture_context_and_select_helpers() {
     assert_eq!(template.render_typed(&BTreeMap::new()).unwrap(), "value");
 
     let mut functions = FuncMap::new();
-    register_group_with_context(&mut functions, "os", FunctionGroup::Os, context.clone()).unwrap();
+    register_group_with_context(&mut functions, FunctionGroup::Os, context.clone()).unwrap();
+    assert_eq!(
+        functions.group(FunctionGroup::Os.as_str()).unwrap(),
+        neotales_sprig::group_names(FunctionGroup::Os)
+    );
     let template = Template::parse(r#"{{ env "KEY" }}"#)
         .unwrap()
         .with_funcs(functions);
@@ -119,11 +140,45 @@ fn registration_variants_capture_context_and_select_helpers() {
     let mut functions = FuncMap::new();
     register_hermetic(&mut functions);
     assert!(!functions.contains("env"));
-    register_group(&mut functions, "os", FunctionGroup::Os).unwrap();
+    register_group(&mut functions, FunctionGroup::Os).unwrap();
     assert!(functions.contains("env"));
     let mut functions = FuncMap::new();
     register_all(&mut functions);
     assert!(functions.contains("upper") && functions.contains("env"));
+}
+
+#[test]
+fn clock_helpers_use_the_captured_snapshot_and_are_absent_from_the_hermetic_set() {
+    let source = r#"{{ now | date "2006-01-02 15:04:05" }}|{{ ago 0 }}"#;
+    let values = BTreeMap::new();
+    let mut hermetic = FuncMap::new();
+    register_hermetic(&mut hermetic);
+    assert!(!hermetic.contains("now"));
+    assert!(!hermetic.contains("ago"));
+
+    let mut full = FuncMap::new();
+    register_all(&mut full);
+    assert!(matches!(
+        Template::parse(source)
+            .unwrap()
+            .with_funcs(full)
+            .render_typed(&values),
+        Err(Error::Function { name, .. }) if name == "now"
+    ));
+    assert!(matches!(
+        call("ago", &[Value::Int(0)]),
+        Err(Error::Function { name, .. }) if name == "ago"
+    ));
+
+    let mut full = FuncMap::new();
+    register_all_with_context(&mut full, Context::new().with_utc_timestamp(60, 0));
+    let template = Template::parse(source).unwrap().with_funcs(full);
+    for _ in 0..2 {
+        assert_eq!(
+            template.render_typed(&values).unwrap(),
+            "1970-01-01 00:01:00|1m0s"
+        );
+    }
 }
 
 #[test]

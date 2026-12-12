@@ -69,12 +69,25 @@ assert_eq!(template.render_typed_with_options(&values, options)?, "local");
 
 **Choose the functions a template can call.** The engine includes `len`, `index`,
 `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `not`, `and`, and `or`. The logical built-ins
-short-circuit and return an operand. Registered functions override built-ins;
-registered `and` and `or` take eager arguments like other callbacks. Registration
-replaces an existing function of the same name. Group membership records what you
-registered, and `with_funcs` replaces the entire map. The [Sprig bridge
-README](https://github.com/neotales/rs-gotmpl/blob/dev/gotmpl-sprig/README.md)
-shows how to register a helper set.
+short-circuit and return an operand. `eq` compares its first operand with each
+remaining operand until one matches.
+
+```rust
+use std::collections::BTreeMap;
+use neotales_gotmpl::{Error, Template};
+
+let template = Template::parse(concat!(
+    r#"{{ eq "stage" "dev" "stage" }}|{{ ge 3 2 }}"#,
+    r#"|{{ and false (index "x" 2) }}|{{ or "ready" (index "x" 2) }}"#,
+))?;
+assert_eq!(template.render_typed(&BTreeMap::new())?, "true|true|false|ready");
+# Ok::<(), Error>(())
+```
+
+Registered functions override built-ins. A registered `and` or `or` evaluates
+all arguments like any other callback. `with_funcs` replaces the entire map.
+See the [Sprig bridge README](https://github.com/neotales/rs-gotmpl/blob/dev/gotmpl-sprig/README.md)
+to register a helper set.
 
 **Bound evaluation.** `ParseOptions` caps source bytes and nesting. `RenderOptions`
 caps output bytes, iterations, calls, template expansions, evaluations, and depth.
@@ -85,7 +98,7 @@ and side effects. The engine performs no I/O and does not escape output for HTML
 | --- | --- |
 | Pipelines and scope | Grouped pipelines, `$` and `:=`, `if`, `with`, list/map `range`, `define`, and `template` with explicit data. Maps iterate by sorted key. |
 | Compared with Go | Mixed integer/float comparisons use exact integer ordering. Whole decimal floats retain `.0` when printed. String `index` returns a byte; missing map keys error. |
-| Deferred | Custom delimiters, full Go `missingkey` modes, `else if`/`else with`, reassignment, integer ranges, `break`/`continue`, `block`, rune literals, `print`/`printf`/`println`, `call`, and escaping functions. |
+| Deferred to 0.2.0 | Custom delimiters, full Go `missingkey` modes, `else if`/`else with`, reassignment, integer ranges, `break`/`continue`, `block`, rune literals, `print`/`printf`/`println`, `call`, and escaping functions. |
 
 ## Licence
 

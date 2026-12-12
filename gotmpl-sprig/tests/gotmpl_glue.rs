@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use neotales_gotmpl::{Error, FuncMap, Template, Value};
+use neotales_gotmpl_sprig::{call, register_all, register_group, register_hermetic};
 use neotales_sprig::{FunctionGroup, group_names, helper_names, hermetic_names};
 
 fn values() -> BTreeMap<String, Value> {
@@ -26,13 +27,7 @@ fn values() -> BTreeMap<String, Value> {
 #[test]
 fn one_group_registers_its_own_helpers() {
     let mut functions = FuncMap::new();
-    functions
-        .register_group(
-            "strings",
-            group_names(FunctionGroup::Strings),
-            neotales_gotmpl_sprig::call,
-        )
-        .expect("the group name is not empty");
+    register_group(&mut functions, FunctionGroup::Strings).unwrap();
 
     let recorded: Vec<&str> = functions
         .group("strings")
@@ -54,13 +49,7 @@ fn one_group_registers_its_own_helpers() {
 #[test]
 fn a_group_only_registers_its_own_names() {
     let mut functions = FuncMap::new();
-    functions
-        .register_group(
-            "strings",
-            group_names(FunctionGroup::Strings),
-            neotales_gotmpl_sprig::call,
-        )
-        .expect("the group name is not empty");
+    register_group(&mut functions, FunctionGroup::Strings).unwrap();
     let error = Template::parse(r#"{{ default "fallback" .empty }}"#)
         .expect("parses")
         .with_funcs(functions)
@@ -76,23 +65,11 @@ fn a_group_only_registers_its_own_names() {
 #[test]
 fn a_second_group_is_added_without_replacing_the_first() {
     let mut functions = FuncMap::new();
-    functions
-        .register_group(
-            "strings",
-            group_names(FunctionGroup::Strings),
-            neotales_gotmpl_sprig::call,
-        )
-        .expect("the group name is not empty");
+    register_group(&mut functions, FunctionGroup::Strings).unwrap();
     assert!(functions.contains("upper"));
     assert!(!functions.contains("default"));
 
-    functions
-        .register_group(
-            "defaults",
-            group_names(FunctionGroup::Defaults),
-            neotales_gotmpl_sprig::call,
-        )
-        .expect("the group name is not empty");
+    register_group(&mut functions, FunctionGroup::Defaults).unwrap();
     assert!(functions.contains("upper"), "the first group was lost");
     assert!(functions.contains("default"));
     assert_eq!(
@@ -116,11 +93,7 @@ fn an_empty_group_name_is_refused() {
     let mut functions = FuncMap::new();
     for group in ["", "   "] {
         let error = functions
-            .register_group(
-                group,
-                group_names(FunctionGroup::Strings),
-                neotales_gotmpl_sprig::call,
-            )
+            .register_group(group, group_names(FunctionGroup::Strings), call)
             .expect_err("an empty group name is refused");
         assert_eq!(error, Error::EmptyGroupName);
     }
@@ -128,14 +101,11 @@ fn an_empty_group_name_is_refused() {
     assert!(functions.groups().next().is_none());
 }
 
-/// The hermetic set is every implemented helper that reads no clock and no
-/// environment, and registering it is one call.
+/// The hermetic set follows Sprig's conservative exclusions.
 #[test]
 fn the_hermetic_set_registers_in_one_call() {
     let mut functions = FuncMap::new();
-    functions
-        .register_group("hermetic", &hermetic_names(), neotales_gotmpl_sprig::call)
-        .expect("the group name is not empty");
+    register_hermetic(&mut functions);
     assert_eq!(functions.len(), hermetic_names().len());
     assert!(!functions.contains("now"));
     assert!(!functions.contains("ago"));
@@ -147,12 +117,11 @@ fn the_hermetic_set_registers_in_one_call() {
     assert_eq!(template.render_typed(&values()).expect("renders"), "ACME");
 }
 
-/// `register_names` loads a list without recording a group, and the form that
-/// reaches a helper through a value's method works once it is registered.
+/// The full set includes the internal implementation of `semver.Compare`.
 #[test]
 fn every_implemented_name_can_be_registered() {
     let mut functions = FuncMap::new();
-    functions.register_names(&helper_names(), neotales_gotmpl_sprig::call);
+    register_all(&mut functions);
     assert_eq!(functions.len(), helper_names().len());
     assert!(functions.groups().next().is_none());
 
@@ -166,13 +135,7 @@ fn every_implemented_name_can_be_registered() {
 #[test]
 fn the_data_structure_group_is_the_combined_set() {
     let mut functions = FuncMap::new();
-    functions
-        .register_group(
-            "data_structures",
-            group_names(FunctionGroup::DataStructures),
-            neotales_gotmpl_sprig::call,
-        )
-        .expect("the group name is not empty");
+    register_group(&mut functions, FunctionGroup::DataStructures).unwrap();
     let template =
         Template::parse(r#"{{ list 1 2 | join "-" }}|{{ dict "a" 1 "b" 2 | keys | join "," }}"#)
             .expect("parses")
@@ -187,13 +150,7 @@ fn the_data_structure_group_is_the_combined_set() {
 #[test]
 fn a_helper_refusal_carries_the_helper_message() {
     let mut functions = FuncMap::new();
-    functions
-        .register_group(
-            "strings",
-            group_names(FunctionGroup::Strings),
-            neotales_gotmpl_sprig::call,
-        )
-        .expect("the group name is not empty");
+    register_group(&mut functions, FunctionGroup::Strings).unwrap();
     let error = Template::parse(r#"{{ trim "a" "b" }}"#)
         .expect("parses")
         .with_funcs(functions)
