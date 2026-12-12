@@ -11,23 +11,22 @@ before the bridge, which depends on them.
    `Cargo.lock`.
 2. Run the locked gates in `AGENTS.md`, including security checks and unpacked `.crate` doctests.
 3. Review `cargo package --list --locked` for each crate. Confirm its README and `LICENSE.md` are present.
-4. Dry-run each core with `cargo publish --dry-run --locked -p <crate>`. The bridge
-   dry run needs both exact core versions in the crates.io index. Before they
+4. Dry-run each core with `cargo publish --dry-run --locked -p <crate>`. The workflow
+   dry-runs the bridge only after both exact core versions return HTTP 200 from
+   crates.io; a confirmed 404 skips it, and any other response fails. Before they
    exist, use `cargo package --workspace --locked` to verify all three archives
    against Cargo's local staging registry.
 5. Commit the manifests and lockfile. Verify the workflow publishes only on a version
    tag push, after matching all three versions and running `cargo deny --locked check`
-   and `cargo audit --file Cargo.lock` at that tag. Do not use a manual dispatch to publish.
+    and `cargo audit` at that tag. Manual dispatch runs checks and package dry-runs only.
 6. Push the release commit and create an annotated tag with
    `git tag -a vX.Y.Z -m "vX.Y.Z"`. Push the tag only after the gates pass.
 
 ## Publish in dependency order
 
-1. Publish `neotales-gotmpl` and `neotales-sprig` from the tag. Either core can go first.
-2. Wait for crates.io to index both exact versions. Check each with
-   `cargo info --registry crates-io neotales-gotmpl@X.Y.Z` and
-   `cargo info --registry crates-io neotales-sprig@X.Y.Z`.
-3. Publish `neotales-gotmpl-sprig` from the same tag once both commands resolve.
+1. The tagged workflow publishes `neotales-gotmpl`, then `neotales-sprig`, then
+   `neotales-gotmpl-sprig`. It skips exact versions already present and retries
+   rate limits and crates.io index lag; other registry errors fail the job.
 
 For the first bridge publication, coordinate this order with the release operator.
 Crates.io trusted publishing cannot create the new crate. After the tagged checks pass

@@ -13,13 +13,19 @@ on:
       - "**"
     paths:
       - "Cargo.toml"
+      - "**/Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/actions/**"
       - "deny.toml"
       - ".github/workflows/audit.yml"
   pull_request:
     paths:
       - "Cargo.toml"
+      - "**/Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/actions/**"
       - "deny.toml"
       - ".github/workflows/audit.yml"
   workflow_dispatch:
@@ -42,6 +48,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -51,7 +59,7 @@ jobs:
         run: cargo install cargo-deny --version 0.20.2 --locked
 
       - name: Check advisories, licences, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
 
   audit:
     name: cargo audit
@@ -59,6 +67,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:

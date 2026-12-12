@@ -39,6 +39,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -50,45 +52,87 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       # `--all-targets` does not run doctests, and the README samples are the
       # supported glue for both crates.
       - name: Doctests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps --locked
+
+      - name: Install wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Check wasm target
+        run: cargo check --locked --target wasm32-unknown-unknown --workspace --all-features
 
       - name: Package without publishing
         run: |
           cargo publish -p neotales-gotmpl --dry-run --locked
           cargo publish -p neotales-sprig --dry-run --locked
+          VERSION="${GITHUB_REF_NAME#v}"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H 'User-Agent: neotales-release (https://github.com/neotales)' "https://crates.io/api/v1/crates/neotales-gotmpl/${VERSION}") || { echo "::error::crates.io lookup failed"; exit 1; }
+          gotmpl_status="$code"
+          sprig_status=$(curl -sS -o /dev/null -w '%{http_code}' -H 'User-Agent: neotales-release (https://github.com/neotales)' "https://crates.io/api/v1/crates/neotales-sprig/${VERSION}") || { echo "::error::crates.io lookup failed"; exit 1; }
+          for status in "$gotmpl_status" "$sprig_status"; do
+            if [[ "$status" != 200 && "$status" != 404 ]]; then echo "::error::unexpected crates.io HTTP status $status"; exit 1; fi
+          done
+          if [[ "$gotmpl_status" == 200 && "$sprig_status" == 200 ]]; then
+            cargo publish -p neotales-gotmpl-sprig --dry-run --locked
+          else
+            echo "at least one exact core version is not indexed (HTTP 404); bridge dry-run skipped"
+          fi
 
   version:
     name: tag matches the crate version
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
 
       - uses: ./.github/actions/setup-vjs
 
-      - name: Compare the tag with both manifests
+      - name: Compare the tag with all manifests
+        id: version
         env:
           TAG: ${{ github.ref_name }}
         run: vjs .github/scripts/check-release-tag.vts
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+  security:
+    name: tagged security checks
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: Install cargo-deny 0.20.2
+        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: Install cargo-audit 0.22.2
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      - run: cargo audit
+      - run: cargo deny --locked check
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, version, security]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # No GitHub environment, deliberately. The trusted publisher stored on
@@ -102,12 +146,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release-publish
-
-      - uses: ./.github/actions/setup-vjs
 
       # Fails when the crate does not exist on crates.io yet, or when the
       # trusted publisher does not match this repository, this workflow file and
@@ -128,31 +172,41 @@ jobs:
       # republish, and do not delete or move the tag.
       - name: Publish both crates
         env:
+          VERSION: ${{ needs.version.outputs.version }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
 
-          version_of() {
-            MANIFEST_PATH="$1" vjs .github/scripts/manifest-version.vts
-          }
-
-          registry_has() {
+          registry_status() {
             local crate="$1" version="$2" code
             code=$(curl -sS -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
-            [ "$code" = "200" ]
+              "https://crates.io/api/v1/crates/${crate}/${version}") || return 1
+            printf '%s' "$code"
           }
 
           publish_crate() {
-            local package="$1" manifest="$2" version
-            version=$(version_of "$manifest")
-            if registry_has "$package" "$version"; then
+            local package="$1" version="$VERSION" status
+            status=$(registry_status "$package" "$version") || { echo "::error::registry lookup failed"; return 1; }
+            if [[ "$status" == 200 ]]; then
               echo "$package $version is already on crates.io; not publishing again"
               return 0
+            elif [[ "$status" != 404 ]]; then
+              echo "::error::unexpected crates.io HTTP status $status"
+              return 1
             fi
-            cargo publish -p "$package" --locked
+            for attempt in $(seq 1 15); do
+              set +e
+              output=$(cargo publish -p "$package" --locked 2>&1); result=$?
+              set -e
+              printf '%s\n' "$output"
+              if [[ $result == 0 ]] || grep -F 'already uploaded' <<<"$output"; then return 0; fi
+              if grep -Eiq '429|rate limit|too many requests|no matching package named|failed to select a version for the requirement' <<<"$output"; then sleep 20; continue; fi
+              return 1
+            done
+            return 1
           }
 
           publish_crate neotales-gotmpl gotmpl/Cargo.toml
           publish_crate neotales-sprig sprig/Cargo.toml
+          publish_crate neotales-gotmpl-sprig gotmpl-sprig/Cargo.toml
